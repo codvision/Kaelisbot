@@ -1,0 +1,138 @@
+"""Configuração tipada e validada. Chaves desconhecidas são rejeitadas (typo em risco = perigo)."""
+from __future__ import annotations
+
+import dataclasses
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+SUPPORTED_EXCHANGES = ("binance", "okx")
+
+
+class ConfigError(ValueError):
+    pass
+
+
+@dataclass
+class CostsCfg:
+    fee_pct: float = 0.10
+    slippage_pct: float = 0.05
+
+
+@dataclass
+class StrategyCfg:
+    timeframe: str = "1h"
+    ema_fast: int = 20
+    ema_slow: int = 50
+    ema_trend: int = 200
+    adx_period: int = 14
+    adx_min: float = 22.0
+    rsi_period: int = 14
+    rsi_max: float = 75.0
+    breakout: int = 20
+    atr_period: int = 14
+    atr_stop_mult: float = 2.5
+
+
+@dataclass
+class RiskCfg:
+    risk_per_trade_pct: float = 1.0
+    max_position_pct: float = 25.0
+    max_open_positions: int = 3
+    max_daily_loss_pct: float = 3.0
+    max_drawdown_pct: float = 12.0
+    flatten_on_halt: bool = True
+    cooldown_minutes: int = 120
+    max_spread_pct: float = 0.15
+    max_chase_pct: float = 0.6
+    min_stop_pct: float = 0.5
+
+
+@dataclass
+class ExchangeCfg:
+    enabled: bool = True
+    testnet: bool = False
+    quote: str = "USDT"
+    capital: float = 1000.0
+    symbols: list[str] = field(default_factory=lambda: ["BTC/USDT"])
+
+
+@dataclass
+class Config:
+    mode: str = "paper"
+    data_dir: str = "data"
+    log_level: str = "INFO"
+    loop_seconds: float = 10.0
+    costs: CostsCfg = field(default_factory=CostsCfg)
+    strategy: StrategyCfg = field(default_factory=StrategyCfg)
+    risk: RiskCfg = field(default_factory=RiskCfg)
+    exchanges: dict[str, ExchangeCfg] = field(default_factory=dict)
+
+    @property
+    def data_path(self) -> Path:
+        p = Path(self.data_dir)
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+
+
+def _build(cls: type, data: dict[str, Any] | None, where: str):
+    data = data or {}
+    if not isinstance(data, dict):
+        raise ConfigError(f"'{where}' deve ser um mapa")
+    names = {f.name for f in dataclasses.fields(cls)}
+    unknown = set(data) - names
+    if unknown:
+        raise ConfigError(f"chaves desconhecidas em '{where}': {sorted(unknown)}")
+    return cls(**data)
+
+
+def validate(cfg: Config) -> Config:
+    def need(cond: bool, msg: str) -> None:
+        if not cond:
+            raise ConfigError(msg)
+
+    need(cfg.mode in ("paper", "live"), "mode deve ser 'paper' ou 'live'")
+    need(cfg.loop_seconds >= 1, "loop_seconds >= 1")
+    r, s, c = cfg.risk, cfg.strategy, cfg.costs
+    need(0 < r.risk_per_trade_pct <= 5, "risk_per_trade_pct deve estar em (0, 5]")
+    need(0 < r.max_position_pct <= 100, "max_position_pct deve estar em (0, 100]")
+    need(r.max_open_positions >= 1, "max_open_positions >= 1")
+    need(0 < r.max_daily_loss_pct <= 50, "max_daily_loss_pct em (0, 50]")
+    need(0 < r.max_drawdown_pct <= 90, "max_drawdown_pct em (0, 90]")
+    need(r.max_daily_loss_pct <= r.max_drawdown_pct, "max_daily_loss_pct deve ser <= max_drawdown_pct")
+    need(r.min_stop_pct > 0, "min_stop_pct > 0")
+    need(0 <= c.fee_pct < 2 and 0 <= c.slippage_pct < 2, "fee_pct/slippage_pct inválidos")
+    need(s.ema_fast < s.ema_slow < s.ema_trend <= 250, "exige ema_fast < ema_slow < ema_trend <= 250")
+    need(s.atr_stop_mult > 0, "atr_stop_mult > 0")
+    for name, ex in cfg.exchanges.items():
+        need(name in SUPPORTED_EXCHANGES, f"exchange não suportada: {name}")
+        need(ex.capital > 0, f"{name}.capital > 0")
+        need(len(ex.symbols) > 0, f"{name}.symbols vazio")
+        for sym in ex.symbols:
+            need("/" in sym and sym.endswith("/" + ex.quote), f"{name}: par {sym} não termina em /{ex.quote}")
+    return cfg
+
+
+def load_config(path: str | Path) -> Config:
+    p = Path(path)
+    if not p.exists():
+        raise ConfigError(f"arquivo de configuração não encontrado: {p} (copie config.example.yaml)")
+    raw = yaml.safe_load(p.read_text()) or {}
+    return config_from_dict(raw)
+
+
+def config_from_dict(raw: dict[str, Any]) -> Config:
+    raw = dict(raw)
+    sub = {
+        "costs": _build(CostsCfg, raw.pop("costs", None), "costs"),
+        "strategy": _build(StrategyCfg, raw.pop("strategy", None), "strategy"),
+        "risk": _build(RiskCfg, raw.pop("risk", None), "risk"),
+    }
+    exchanges = {
+        name: _build(ExchangeCfg, body, f"exchanges.{name}")
+        for name, body in (raw.pop("exchanges", None) or {}).items()
+    }
+    top = _build(Config, {**raw, **sub, "exchanges": exchanges}, "raiz")
+    return validate(top)

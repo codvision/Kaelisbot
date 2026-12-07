@@ -1,0 +1,16 @@
+[Unit]
+Description=Kaelisbot trading bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=kaelis
+WorkingDirectory=/opt/kaelisbot
+ExecStart=/opt/kaelisbot/.venv/bin/python -m kaelisbot run
+Restart=always
+RestartSec=10
+NoNewPrivileges=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

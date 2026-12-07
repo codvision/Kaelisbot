@@ -1,0 +1,48 @@
+# Kaelisbot — configuração. Copie para config.yaml.
+mode: paper            # paper = simulação com preços reais (padrão) | live = dinheiro real
+data_dir: data
+log_level: INFO
+loop_seconds: 10       # frequência de checagem de stops/preço
+
+costs:                 # usado em simulação, dimensionamento e backtest
+  fee_pct: 0.10        # taxa por ordem (taker). Ajuste ao seu nível de VIP/BNB
+  slippage_pct: 0.05
+
+exchanges:
+  binance:
+    enabled: true
+    testnet: false     # true = Binance Spot Testnet (chaves próprias do testnet)
+    quote: USDT
+    capital: 1000      # TETO em USDT que o bot pode usar. O resto da conta nunca é tocado.
+    symbols: [BTC/USDT, ETH/USDT, SOL/USDT, BNB/USDT]
+  okx:
+    enabled: false
+    testnet: false     # true = modo demo da OKX (chaves demo)
+    quote: USDT
+    capital: 1000
+    symbols: [BTC/USDT, ETH/USDT, SOL/USDT]
+
+strategy:              # seguimento de tendência (long-only, spot)
+  timeframe: 1h
+  ema_fast: 20
+  ema_slow: 50
+  ema_trend: 200       # máx. 250
+  adx_period: 14
+  adx_min: 22          # só opera com tendência com força
+  rsi_period: 14
+  rsi_max: 75          # evita comprar topo esticado
+  breakout: 20         # compra rompimento da máxima de N candles
+  atr_period: 14
+  atr_stop_mult: 2.5   # stop = preço - 2.5*ATR, sobe junto com o preço (trailing)
+
+risk:
+  risk_per_trade_pct: 1.0     # % do capital arriscado por operação (até o stop)
+  max_position_pct: 25        # máx. % do capital em uma posição
+  max_open_positions: 3
+  max_daily_loss_pct: 3.0     # atingiu: sem novas entradas até 00:00 UTC
+  max_drawdown_pct: 12.0      # atingiu: bot trava (e zera posições) até você rodar `resume`
+  flatten_on_halt: true
+  cooldown_minutes: 120       # espera após uma operação perdedora no mesmo par
+  max_spread_pct: 0.15        # não entra com spread maior
+  max_chase_pct: 0.6          # não entra se o preço já fugiu >0.6% do fechamento do sinal
+  min_stop_pct: 0.5           # stop mais curto que isso = ruído/taxa; ignora

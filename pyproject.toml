@@ -1,0 +1,15 @@
+[project]
+name = "kaelisbot"
+version = "0.1.0"
+description = "Kaelisbot - bot de trading automático para Binance e OKX (spot)"
+requires-python = ">=3.10"
+dependencies = ["ccxt>=4.4", "pandas>=2.0", "numpy>=1.26", "PyYAML>=6.0"]
+
+[project.scripts]
+kaelisbot = "kaelisbot.cli:main"
+
+[tool.setuptools]
+packages = ["kaelisbot"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
