@@ -1,0 +1,71 @@
+# Roteiro de evolução do Kaelisbot
+
+Princípio: **primeiro sobreviver, depois lucrar, depois otimizar.** Cada fase só começa quando a anterior passa no seu critério de aceite. "Mais inteligente" aqui significa decidir melhor *com evidência*, nunca contornar o risco.
+
+## Fase 0 — Blindagem operacional (antes de qualquer dinheiro real relevante)
+Reduz o risco de **falha do bot**, hoje o maior risco do projeto.
+- [ ] **Stops nativos na exchange** (STOP_LOSS_LIMIT na Binance, ordens condicionais/algo na OKX), com cancela-e-recria no trailing. Hoje o stop só existe enquanto o bot está de pé.
+- [ ] **Idempotência de ordens**: `clientOrderId` único gravado *antes* de enviar; na reinicialização, reconciliar ordens abertas/recentes com o estado local (fecha a brecha "caiu entre a ordem e o registro").
+- [ ] **Tratar execução parcial** e ordens rejeitadas/expiradas em todos os caminhos.
+- [ ] **Preços por WebSocket** (stop em milissegundos, menos chamadas REST, menos rate limit) com fallback para REST.
+- [ ] **Heartbeat externo** (ex.: healthchecks.io): se o bot parar de dar sinal, você é avisado em minutos.
+- [ ] **Validação de dados**: rejeitar candle faltando, preço fora do padrão, relógio dessincronizado.
+- [ ] **Teto de exposição total** entre exchanges e **comando de emergência** (`/halt`, `/flatten` por Telegram, com autenticação do seu chat).
+- [ ] Testes de integração no **testnet** (Binance Spot Testnet, OKX demo) rodando em CI.
+- **Aceite:** 30 dias no testnet/paper sem divergência de estado, e um "teste de caos" (matar o processo no meio de uma ordem) recupera sozinho.
+
+## Fase 1 — Validação rigorosa (saber se a estratégia presta)
+Reduz o risco de **operar algo que não tem vantagem**.
+- [ ] Backtest **multi-ativo em portfólio** (capital compartilhado, mesmas regras do live).
+- [ ] **Walk-forward** (otimiza numa janela, testa na seguinte) e **out-of-sample** reservado, nunca tocado ao ajustar.
+- [ ] **Monte Carlo** (embaralhar ordem dos trades) para estimar pior drawdown plausível.
+- [ ] Custos reais: taxas do seu nível, spread e slippage **medidos no paper/live** e realimentados no backtest.
+- [ ] Métricas além do retorno: expectativa por trade, Calmar, tempo em drawdown, estabilidade dos parâmetros.
+- [ ] **Relatório paper vs backtest**: se divergir muito, há bug ou custo subestimado.
+- **Aceite (para ir ao live):** expectativa positiva após custos em vários ativos e períodos, drawdown simulado abaixo do limite configurado, e paper ≥ 4 semanas coerente com o backtest.
+
+## Fase 2 — Execução mais barata e precisa
+- [ ] Ordens **limit/post-only** quando possível (taxa menor, sem slippage), com timeout e fallback a mercado.
+- [ ] Fatiamento (TWAP) para tamanhos que movem o book; liquidez mínima por par.
+- [ ] Otimizar taxas (BNB na Binance, nível VIP/maker).
+- [ ] Medir e registrar **slippage real por trade**; alerta se piorar.
+
+## Fase 3 — Risco adaptativo
+- [ ] **Dimensionamento por volatilidade** (alvo de vol da carteira) em vez de % fixo.
+- [ ] **Correlação entre pares**: BTC/ETH/SOL andam juntos; limitar risco agregado, não só por posição.
+- [ ] **Filtro de regime de mercado** (ex.: BTC acima da média longa = liga alts; senão reduz risco).
+- [ ] Disjuntores novos: volatilidade extrema, notícia/evento, exchange lenta, spreads anormais, sequência de perdas (reduz tamanho gradualmente).
+- [ ] Kelly **fracionado** (¼) só depois de a expectativa estar bem estimada.
+
+## Fase 4 — Mais estratégias, escolhidas por regime
+- [ ] **Reversão à média** para mercado lateral (onde a tendência perde).
+- [ ] **Seletor de regime** (tendência / lateral / alta volatilidade) que liga a estratégia certa ou fica fora.
+- [ ] Alocação entre estratégias por desempenho recente, com piso e teto (evita "perseguir o que funcionou ontem").
+- [ ] Só depois: short/futuros (alavancagem multiplica erro; exige nova camada de risco: liquidação, funding, margem).
+- **Aceite:** cada estratégia passa sozinha na Fase 1 antes de entrar no conjunto.
+
+## Fase 5 — Inteligência (ML) com disciplina
+ML é a parte mais sujeita a autoengano. Regras: ele **filtra e dimensiona, não tem poder de ultrapassar os limites de risco**; entra primeiro em **modo sombra** (registra o que decidiria, sem operar).
+- [ ] **Meta-labeling**: modelo que estima a probabilidade de *cada sinal da estratégia* dar certo e filtra os fracos (ou ajusta o tamanho).
+- [ ] Features: volatilidade, volume, funding/open interest, correlação com BTC, horário, sentimento/on-chain (se agregarem valor medido).
+- [ ] Validação correta de séries temporais: **purged/embargoed k-fold**, nunca embaralhar o tempo.
+- [ ] **Detecção de regime** (clusters/HMM) alimentando a Fase 4.
+- [ ] **Monitor de deriva**: se a distribuição dos dados ou a precisão do modelo degradar, desliga o modelo e volta às regras simples.
+- [ ] Reotimização periódica **walk-forward**, com mudança de parâmetros limitada e registrada.
+- **Aceite:** em sombra por ≥ 8 semanas, melhora a expectativa líquida *fora da amostra* de forma estável; senão, não vai para produção.
+
+## Fase 6 — Operação e observabilidade (contínua)
+- [ ] Painel (equity, posições, drawdown, slippage, latência) e **relatório diário/semanal** automático.
+- [ ] Log estruturado + trilha de auditoria de cada decisão ("por que comprou/não comprou").
+- [ ] CI (testes + lint), versionamento do `config.yaml`, migrações do banco, backup do estado.
+- [ ] Segredos em cofre (não só `.env`), rotação de chaves, runbook de incidente.
+- [ ] **Revisão mensal**: comparar expectativa real vs esperada; desligar estratégia que sair do intervalo previsto.
+
+## Regras de promoção (valem sempre)
+1. Mudança nova: backtest → paper → live com **capital mínimo** → escala gradual (dobrar só após 4 semanas estáveis).
+2. Uma mudança por vez, para saber o que ajudou ou piorou.
+3. Mexer em risco só para **apertar**, nunca afrouxar após uma sequência de perdas.
+4. Se o drawdown real passar do esperado no backtest, **parar e investigar** antes de continuar.
+
+## Ordem sugerida
+`Fase 0 → Fase 1 → (live pequeno) → Fase 3 → Fase 2 → Fase 4 → Fase 5`, com a Fase 6 em paralelo. As fases 0 e 1 são as que mais evitam perda de dinheiro; ML vem por último porque só vale a pena sobre uma base já validada.
