@@ -34,11 +34,13 @@ Reduz o risco de **operar algo que não tem vantagem**.
 - [x] Medir e registrar **slippage real por trade**; alerta no Telegram se a média passar de 2x o assumido.
 
 ## Fase 3 — Risco adaptativo
-- [ ] **Dimensionamento por volatilidade** (alvo de vol da carteira) em vez de % fixo.
-- [ ] **Correlação entre pares**: BTC/ETH/SOL andam juntos; limitar risco agregado, não só por posição.
-- [ ] **Filtro de regime de mercado** (ex.: BTC acima da média longa = liga alts; senão reduz risco).
-- [ ] Disjuntores novos: volatilidade extrema, notícia/evento, exchange lenta, spreads anormais, sequência de perdas (reduz tamanho gradualmente).
-- [ ] Kelly **fracionado** (¼) só depois de a expectativa estar bem estimada.
+- [x] **Dimensionamento por volatilidade**: vol realizada da referência (BTC) acima do alvo reduz o risco (nunca aumenta).
+- [x] **Correlação entre pares**: posições com correlação ≥ 0,8 formam um cluster com teto de risco aberto (2% do capital).
+- [x] **Filtro de regime**: referência abaixo da EMA200 = metade do risco.
+- [x] Disjuntores novos: volatilidade explosiva (pausa), API lenta, sequência de perdas (risco ×0,5). *Calendário de notícias/eventos não implementado: exige fonte de dados externa; use `halt` manual em eventos.*
+- [x] Kelly **fracionado** (¼), só com ≥ 50 trades e **somente para reduzir** o risco quando a vantagem medida é fraca.
+
+*Todos os ajustes adaptativos só reduzem risco e são aplicados igualmente no backtest (paridade), então `validate` já os reflete.*
 
 ## Fase 4 — Mais estratégias, escolhidas por regime
 - [ ] **Reversão à média** para mercado lateral (onde a tendência perde).

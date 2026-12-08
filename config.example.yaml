@@ -60,3 +60,17 @@ risk:
   max_spread_pct: 0.15        # não entra com spread maior
   max_chase_pct: 0.6          # não entra se o preço já fugiu >0.6% do fechamento do sinal
   min_stop_pct: 0.5           # stop mais curto que isso = ruído/taxa; ignora
+  # --- risco adaptativo: todos só REDUZEM o risco, nunca aumentam ---
+  reference_symbol: BTC/USDT  # termômetro do mercado
+  vol_target_annual_pct: 60   # vol da referência acima disso -> menos risco (0 desliga)
+  vol_mult_min: 0.4
+  bear_risk_mult: 0.5         # referência abaixo da EMA200 -> metade do risco
+  vol_spike_ratio: 3.0        # vol 24h >= 3x a vol 7d -> pausa entradas
+  loss_streak_n: 3            # 3 perdas seguidas -> risco x0.5 até a próxima vitória
+  loss_streak_mult: 0.5
+  kelly_fraction: 0.25        # com >=50 trades, reduz o risco se a vantagem medida for fraca
+  kelly_min_trades: 50
+  kelly_floor: 0.25
+  corr_threshold: 0.8         # pares correlacionados somam risco no mesmo cluster
+  cluster_risk_cap_pct: 2.0   # risco aberto máx. de um cluster (% do capital)
+  max_api_latency_s: 5.0

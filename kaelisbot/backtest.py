@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 
+from . import adaptive as ad
 from .config import Config, StrategyCfg
 from .risk import RiskManager
 from .strategy import TrendStrategy
@@ -39,15 +40,23 @@ class Prepared:
     ema_slow: np.ndarray
     sig: np.ndarray
     index: dict
+    ema_t: np.ndarray = None
+    vol: np.ndarray = None
+    vol_s: np.ndarray = None
+    lr: np.ndarray = None
 
 
-def prepare_symbol(df: pd.DataFrame, scfg: StrategyCfg) -> Prepared:
+def prepare_symbol(df: pd.DataFrame, scfg: StrategyCfg, tf_seconds: int = 3600) -> Prepared:
     st = TrendStrategy(scfg)
     d = st.prepare(df).reset_index(drop=True)
     ts = d["ts"].to_numpy(dtype="int64")
+    bpy = ad.bars_per_year(tf_seconds)
     return Prepared(ts, d["open"].to_numpy(float), d["high"].to_numpy(float), d["low"].to_numpy(float),
                     d["close"].to_numpy(float), d["atr"].to_numpy(float), d["ema_slow"].to_numpy(float),
-                    st.entry_mask(d).to_numpy(bool), {int(t): i for i, t in enumerate(ts)})
+                    st.entry_mask(d).to_numpy(bool), {int(t): i for i, t in enumerate(ts)},
+                    d["ema_trend"].to_numpy(float), ad.vol_series(d["close"], ad.VOL_WIN, bpy).to_numpy(float),
+                    ad.vol_series(d["close"], ad.VOL_SHORT, bpy).to_numpy(float),
+                    np.log(d["close"]).diff().fillna(0.0).to_numpy(float))
 
 
 def metrics(res: BtResult, initial: float, bars_per_year: float = 24 * 365) -> dict:
@@ -81,7 +90,7 @@ def metrics(res: BtResult, initial: float, bars_per_year: float = 24 * 365) -> d
 def run_portfolio(prep: dict[str, Prepared], cfg: Config, initial: float = 1000.0,
                   start_ts: int | None = None, end_ts: int | None = None) -> BtResult:
     rm = RiskManager(cfg.risk, cfg.costs)
-    r, mult = cfg.risk, cfg.strategy.atr_stop_mult
+    r, mult_atr = cfg.risk, cfg.strategy.atr_stop_mult
     fee, slip = cfg.costs.fee_pct / 100, cfg.costs.slippage_pct / 100
     timeline = np.unique(np.concatenate([p.ts for p in prep.values()]))
     if start_ts is not None:
@@ -95,6 +104,9 @@ def run_portfolio(prep: dict[str, Prepared], cfg: Config, initial: float = 1000.
     last_close: dict[str, float] = {}
     last_loss: dict[str, int] = {}
     day, day_equity = None, initial
+    ref_sym = r.reference_symbol if r.reference_symbol in prep else next(iter(prep))
+    ref = {"vol": float("nan"), "vol_s": float("nan"), "close": float("nan"), "ema": float("nan")}
+    last_idx: dict[str, int] = {}
     res = BtResult()
     eq_curve = []
 
@@ -131,10 +143,21 @@ def run_portfolio(prep: dict[str, Prepared], cfg: Config, initial: float = 1000.
             eq_now = equity()
             if (day_equity - eq_now) / day_equity * 100 >= r.max_daily_loss_pct:
                 continue
+            if ad.vol_spike(ref["vol_s"], ref["vol"], r):
+                continue
+            pnls = [x["pnl"] for x in res.trades]
+            rmult = (ad.vol_mult(ref["vol"], r) * ad.regime_mult(ref["close"], ref["ema"], r)
+                    * ad.streak_mult(pnls, r) * ad.kelly_mult(pnls, r))
+            me = prep[sym].lr[max(0, last_idx[sym] - ad.CORR_WIN + 1): last_idx[sym] + 1]
+            cluster = 0.0
+            for s2, p2 in pos.items():
+                other = prep[s2].lr[max(0, last_idx[s2] - ad.CORR_WIN + 1): last_idx[s2] + 1]
+                if ad.corr(me, other) >= r.corr_threshold:
+                    cluster += max(0.0, (p2["entry"] - p2["stop"]) * p2["amount"]) / eq_now * 100
             px = pr.o[i] * (1 + slip)
-            stop = px - mult * atr
+            stop = px - mult_atr * atr
             invested = sum(p["cost"] for p in pos.values())
-            amt, _ = rm.position_size(eq_now, cash, px, stop, invested)
+            amt, _ = rm.position_size(eq_now, cash, px, stop, invested, risk_mult=rmult, cluster_risk_pct=cluster)
             if amt > 0:
                 cost = amt * px
                 cash -= cost
@@ -152,12 +175,15 @@ def run_portfolio(prep: dict[str, Prepared], cfg: Config, initial: float = 1000.
                 else:
                     p["high"] = max(p["high"], pr.h[i])
                     a = pr.atr[i] if not np.isnan(pr.atr[i]) else p["atr"]
-                    p["stop"] = max(p["stop"], p["high"] - mult * a)
+                    p["stop"] = max(p["stop"], p["high"] - mult_atr * a)
                     if pr.c[i] < pr.ema_slow[i]:
                         close(sym, pr.c[i] * (1 - slip), t, i, "trend_lost")
             elif pr.sig[i] and not halted:
                 pending[sym] = float(pr.atr[i])
             last_close[sym] = pr.c[i]
+            last_idx[sym] = i
+            if sym == ref_sym:
+                ref.update(vol=pr.vol[i], vol_s=pr.vol_s[i], close=pr.c[i], ema=pr.ema_t[i])
         # 4) disjuntor de drawdown
         eq_now = equity()
         peak = max(peak, eq_now)

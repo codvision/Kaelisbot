@@ -11,6 +11,8 @@ import threading
 import time
 from pathlib import Path
 
+from . import adaptive as ad
+from . import indicators as ind
 from .config import Config
 from .exchange import BaseExchange, Fill, build_exchange, new_client_id, tf_seconds
 from .control import TelegramControl
@@ -37,6 +39,7 @@ class Engine:
         self._started = False
         self._warned: dict[str, bool] = {}
         self._slip_alert = 0.0
+        self._rets: dict = {}  # retornos recentes por par (correlação)
         self.commands: queue.Queue[str] = queue.Queue()  # comandos externos (Telegram), executados na thread do engine
         self.last_ok = time.time()
 
@@ -241,6 +244,7 @@ class Engine:
             return
         self.store.set(f"last_candle:{sym}", last_ts)
 
+        self._rets[sym] = ad.log_returns(df["close"].to_numpy())
         row = self.strategy.prepare(df).iloc[-1]
         pos = self.store.positions().get(sym)
         if allow_entries and not pos and not self._data_ok(df, sym):
@@ -255,7 +259,7 @@ class Engine:
         elif allow_entries:
             sig = self.strategy.entry(row)
             if sig:
-                self._enter(sym, float(row["close"]), sig, now)
+                self._enter(sym, float(row["close"]), sig, now, df)
 
     def _data_ok(self, df, sym: str) -> bool:
         """Barra entradas com dados suspeitos: buracos nos candles ou preço ao vivo muito longe do último fechamento."""
@@ -271,7 +275,38 @@ class Engine:
         return True
 
     # ---------- ordens ----------
-    def _enter(self, sym: str, signal_close: float, sig: EntrySignal, now: float) -> None:
+    def _risk_context(self, sym: str, df) -> tuple[float, str]:
+        """(multiplicador de risco, motivo de bloqueio). Referência = BTC por padrão. Falha de dados => sem ajuste."""
+        r = self.cfg.risk
+        try:
+            ref = df if r.reference_symbol == sym else self.ex.closed_candles(r.reference_symbol, self.tf, 300)
+            close = ref["close"]
+            bpy = ad.bars_per_year(tf_seconds(self.tf))
+            vol = float(ad.vol_series(close, ad.VOL_WIN, bpy).iloc[-1])
+            vol_s = float(ad.vol_series(close, ad.VOL_SHORT, bpy).iloc[-1])
+            ema_t = float(ind.ema(close, self.cfg.strategy.ema_trend).iloc[-1])
+        except Exception as e:  # noqa: BLE001
+            log.warning("%s: sem contexto de mercado (%s); risco sem ajuste", self.name, type(e).__name__)
+            return 1.0, ""
+        if ad.vol_spike(vol_s, vol, r):
+            return 0.0, f"volatilidade explosiva ({vol_s:.0f}% vs {vol:.0f}%)"
+        pnls = self.store.recent_pnls()
+        mult = (ad.vol_mult(vol, r) * ad.regime_mult(float(close.iloc[-1]), ema_t, r)
+                * ad.streak_mult(pnls, r) * ad.kelly_mult(pnls, r))
+        return mult, ""
+
+    def _cluster_risk(self, sym: str, equity: float) -> float:
+        """Risco aberto (% do capital) das posições correlacionadas com `sym`."""
+        r, me, total = self.cfg.risk, self._rets.get(sym), 0.0
+        if me is None or equity <= 0:
+            return 0.0
+        for s2, p in self.store.positions().items():
+            other = self._rets.get(s2)
+            if other is not None and ad.corr(me, other) >= r.corr_threshold:
+                total += max(0.0, (p.entry_price - p.stop) * p.amount) / equity * 100
+        return total
+
+    def _enter(self, sym: str, signal_close: float, sig: EntrySignal, now: float, df=None) -> None:
         r = self.cfg.risk
         positions = self.store.positions()
         if len(positions) >= r.max_open_positions:
@@ -279,7 +314,11 @@ class Engine:
         if now - self.store.last_loss_ts(sym) < r.cooldown_minutes * 60:
             log.info("%s %s: em cooldown pós-perda", self.name, sym)
             return
+        t0 = time.time()
         tk = self.ex.ticker(sym)
+        if time.time() - t0 > r.max_api_latency_s:
+            log.warning("%s %s: API lenta (%.1fs); sem nova posição", self.name, sym, time.time() - t0)
+            return
         spread = (tk.ask - tk.bid) / tk.ask * 100 if tk.ask else 99
         if spread > r.max_spread_pct:
             log.info("%s %s: spread %.3f%% alto; ignorando sinal", self.name, sym, spread)
@@ -293,8 +332,15 @@ class Engine:
             return
         stop = tk.ask - self.cfg.strategy.atr_stop_mult * sig.atr
         equity = self.equity({s: self.ex.ticker(s).last for s in positions})
+        mult, block = self._risk_context(sym, df) if df is not None else (1.0, "")
+        if block:
+            log.info("%s %s: entrada bloqueada — %s", self.name, sym, block)
+            return
         amount, why = self.risk.position_size(equity, self.available(), tk.ask, stop,
-                                              invested=sum(p.entry_cost for p in positions.values()))
+                                              invested=sum(p.entry_cost for p in positions.values()),
+                                              risk_mult=mult, cluster_risk_pct=self._cluster_risk(sym, equity))
+        if mult < 0.999:
+            log.info("%s %s: risco reduzido x%.2f (volatilidade/regime/sequência/Kelly)", self.name, sym, mult)
         if tk.quote_volume and amount > 0:  # limita impacto de mercado
             amount = min(amount, tk.quote_volume * e.max_order_pct_of_volume / 100 / tk.ask)
         amount = self.ex.round_amount(sym, amount) if amount > 0 else 0.0

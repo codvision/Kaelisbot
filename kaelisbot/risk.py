@@ -20,7 +20,7 @@ class RiskManager:
         self.costs = costs
 
     def position_size(self, equity: float, available: float, entry: float, stop: float,
-                      invested: float = 0.0) -> tuple[float, str]:
+                      invested: float = 0.0, risk_mult: float = 1.0, cluster_risk_pct: float = 0.0) -> tuple[float, str]:
         """Quantidade (base) tal que, se o stop for atingido, a perda ≈ risk_per_trade_pct do capital,
         incluindo taxas (entrada+saída) e slippage. Retorna (0, motivo) se inválido."""
         if entry <= 0 or stop <= 0 or stop >= entry:
@@ -30,7 +30,12 @@ class RiskManager:
             return 0.0, f"stop muito curto ({stop_pct:.2f}%)"
         cost_per_unit = entry * (2 * self.costs.fee_pct + self.costs.slippage_pct) / 100
         loss_per_unit = (entry - stop) + cost_per_unit
-        by_risk = equity * self.r.risk_per_trade_pct / 100 / loss_per_unit
+        risk_pct = self.r.risk_per_trade_pct * risk_mult
+        room_cluster = self.r.cluster_risk_cap_pct - cluster_risk_pct   # risco aberto de posições correlacionadas
+        if room_cluster <= 0:
+            return 0.0, "cluster correlacionado no teto de risco"
+        risk_pct = min(risk_pct, room_cluster)
+        by_risk = equity * risk_pct / 100 / loss_per_unit
         room = equity * self.r.max_total_exposure_pct / 100 - invested
         if room <= 0:
             return 0.0, "teto de exposição total atingido"

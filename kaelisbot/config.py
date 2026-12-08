@@ -50,6 +50,20 @@ class RiskCfg:
     max_spread_pct: float = 0.15
     max_chase_pct: float = 0.6
     min_stop_pct: float = 0.5
+    # --- risco adaptativo (só reduzem o risco, nunca aumentam) ---
+    reference_symbol: str = "BTC/USDT"   # termômetro do mercado (regime/volatilidade)
+    vol_target_annual_pct: float = 60.0  # 0 desliga. Vol da referência > alvo -> reduz risco
+    vol_mult_min: float = 0.4
+    bear_risk_mult: float = 0.5          # referência abaixo da EMA longa
+    vol_spike_ratio: float = 3.0         # vol 24h / vol 7d >= 3 pausa entradas (0 desliga)
+    loss_streak_n: int = 3               # N perdas seguidas -> risco reduzido (0 desliga)
+    loss_streak_mult: float = 0.5
+    kelly_fraction: float = 0.25         # 0 desliga
+    kelly_min_trades: int = 50
+    kelly_floor: float = 0.25
+    corr_threshold: float = 0.8          # pares com correlação >= isto formam um "cluster"
+    cluster_risk_cap_pct: float = 2.0    # risco aberto máximo do cluster (% do capital)
+    max_api_latency_s: float = 5.0       # API lenta demais: não abre posição
 
 
 @dataclass
@@ -121,6 +135,9 @@ def validate(cfg: Config) -> Config:
     need(0 < r.max_drawdown_pct <= 90, "max_drawdown_pct em (0, 90]")
     need(r.max_daily_loss_pct <= r.max_drawdown_pct, "max_daily_loss_pct deve ser <= max_drawdown_pct")
     need(r.min_stop_pct > 0, "min_stop_pct > 0")
+    need(0 < r.vol_mult_min <= 1 and 0 < r.bear_risk_mult <= 1 and 0 < r.loss_streak_mult <= 1 and 0 < r.kelly_floor <= 1,
+         "multiplicadores de risco devem estar em (0, 1]")
+    need(0 <= r.kelly_fraction <= 1 and 0 < r.cluster_risk_cap_pct <= 10 and 0 < r.corr_threshold <= 1, "risco adaptativo: valores inválidos")
     need(0 <= c.fee_pct < 2 and 0 <= c.slippage_pct < 2, "fee_pct/slippage_pct inválidos")
     need(s.ema_fast < s.ema_slow < s.ema_trend <= 250, "exige ema_fast < ema_slow < ema_trend <= 250")
     need(s.atr_stop_mult > 0, "atr_stop_mult > 0")

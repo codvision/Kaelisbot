@@ -82,6 +82,11 @@ class Store:
         with self.lock:
             return float(self.db.execute("SELECT COALESCE(SUM(pnl),0) FROM trades WHERE side='sell'").fetchone()[0])
 
+    def recent_pnls(self, n: int = 200) -> list[float]:
+        with self.lock:
+            rows = self.db.execute("SELECT pnl FROM trades WHERE side='sell' ORDER BY id DESC LIMIT ?", (n,)).fetchall()
+        return [float(r[0]) for r in reversed(rows)]
+
     def last_loss_ts(self, symbol: str) -> float:
         with self.lock:
             row = self.db.execute(
