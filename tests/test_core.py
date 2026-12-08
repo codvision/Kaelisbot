@@ -54,3 +54,13 @@ def test_backtest_runs_and_has_no_lookahead(cfg):
     assert s["trades"] >= 1
     assert all(t["i_in"] >= 1 for t in res.trades)           # nunca entra no candle do sinal
     assert res.equity.min() > 0
+
+
+def test_example_config_loads_and_yaml_off_is_handled(tmp_path):
+    from pathlib import Path
+    from kaelisbot.config import load_config
+    cfg = load_config(Path(__file__).parent.parent / "config.example.yaml")
+    assert cfg.mode == "paper" and cfg.ml.mode == "off" and cfg.enabled_strategies == ["trend"]
+    y = tmp_path / "c.yaml"
+    y.write_text("ml:\n  mode: off\n")          # sem aspas: o YAML devolve False
+    assert load_config(y).ml.mode == "off"

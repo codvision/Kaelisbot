@@ -53,12 +53,13 @@ Reduz o risco de **operar algo que não tem vantagem**.
 
 ## Fase 5 — Inteligência (ML) com disciplina
 ML é a parte mais sujeita a autoengano. Regras: ele **filtra e dimensiona, não tem poder de ultrapassar os limites de risco**; entra primeiro em **modo sombra** (registra o que decidiria, sem operar).
-- [ ] **Meta-labeling**: modelo que estima a probabilidade de *cada sinal da estratégia* dar certo e filtra os fracos (ou ajusta o tamanho).
-- [ ] Features: volatilidade, volume, funding/open interest, correlação com BTC, horário, sentimento/on-chain (se agregarem valor medido).
-- [ ] Validação correta de séries temporais: **purged/embargoed k-fold**, nunca embaralhar o tempo.
-- [ ] **Detecção de regime** (clusters/HMM) alimentando a Fase 4.
-- [ ] **Monitor de deriva**: se a distribuição dos dados ou a precisão do modelo degradar, desliga o modelo e volta às regras simples.
-- [ ] Reotimização periódica **walk-forward**, com mudança de parâmetros limitada e registrada.
+- [x] **Meta-labeling** (`ml-train`): regressão logística que estima a chance de cada sinal dar certo; só FILTRA (limiar = taxa de acerto do treino + 5 pp). Nunca cria sinal nem aumenta risco.
+- [x] Features (19): RSI, ADX, ATR%, distâncias às médias, força do rompimento, z-score de Bollinger, volatilidade, retornos, volume, hora, regime e vol da referência. *Funding/open interest/sentimento/on-chain NÃO implementados: dependem de fontes de dados externas (e muitas pagas) que não temos aqui; entram como features novas se você contratar uma fonte.*
+- [x] Validação correta de séries temporais: **purged/embargoed k-fold** (treino nunca toca a janela do teste nem o embargo de 24 candles; limiar fixado só com dados de treino).
+- [x] **Detecção de regime** (k-means em vol + distância à EMA200 da referência) como features do modelo. *Não troca estratégias sozinha: a seleção de estratégia segue as regras disjuntas da Fase 4.*
+- [x] **Monitor de deriva**: features ≥ 1,5 desvios do treino em ≥ 25% delas, ou AUC real < 0,45 → desliga o modelo sozinho, avisa no Telegram e volta às regras.
+- [x] Retreino periódico com registro (`models/registry.jsonl`) e **trava**: modelo novo com AUC OOS mais de 0,03 pior que o atual não o substitui. *Parâmetros da estratégia (EMA, ATR…) NÃO se auto-ajustam: use `walkforward` e decida você — auto-ajuste de parâmetros é a principal fonte de overfitting.*
+- Modo sombra: `ml.mode: shadow` registra a probabilidade de cada entrada e o resultado, sem agir; `ml-report` mostra acerto de p≥limiar vs p<limiar e AUC real. `active` só liga com modelo aprovado no CV **e** ≥ 56 dias de sombra (senão o bot rebaixa para sombra sozinho).
 - **Aceite:** em sombra por ≥ 8 semanas, melhora a expectativa líquida *fora da amostra* de forma estável; senão, não vai para produção.
 
 ## Fase 6 — Operação e observabilidade (contínua)

@@ -172,6 +172,42 @@ def cmd_report(cfg, a) -> int:
     return 0
 
 
+def cmd_ml_train(cfg, a) -> int:
+    """Treina o meta-modelo, valida com purged k-fold e salva (aprovado ou não; só shadow se não aprovado)."""
+    from .ml import meta
+    dfs = _load_dfs(cfg, a)
+    ref = cfg.risk.reference_symbol if cfg.risk.reference_symbol in dfs else next(iter(dfs))
+    reg = meta.fit_regime(dfs, cfg, ref)
+    d = meta.build_dataset(dfs, cfg, a.strategy, reg, ref)
+    print(f"{len(d)} eventos de sinal ({a.strategy}) para treino")
+    if len(d) < cfg.ml.min_events:
+        print(f"RECUSADO: mínimo {cfg.ml.min_events} eventos (use mais pares/dias). Amostra pequena = modelo que decora ruído.")
+        return 1
+    cv = meta.cross_validate(d, cfg)
+    for f in cv["folds"]:
+        print("  fold:", f)
+    print("\n== Critérios (fora da amostra, purged k-fold) ==")
+    for name, ok, val in cv["checks"]:
+        print(f"  [{'OK' if ok else 'FALHA'}] {name}: {val}")
+    art = meta.train_final(d, cfg, reg, cv, a.strategy)
+    replaced = meta.save_model(art, cfg, a.strategy)
+    print(f"\nModelo {'salvo' if replaced else 'NÃO substituído (pior que o atual)'} | aprovado no CV: {cv['aprovado']}")
+    print("Próximo passo: ml.mode: shadow por >= 8 semanas; só então active." if cv["aprovado"] else
+          "Não aprovado: use no máximo em shadow para coletar evidência, ou não use.")
+    return 0 if cv["aprovado"] else 1
+
+
+def cmd_ml_report(cfg, a) -> int:
+    from .ml.runtime import MLRuntime
+    from .store import Store
+    for name in cfg.exchanges:
+        p = cfg.data_path / f"{name}.sqlite"
+        if p.exists():
+            for strat in cfg.enabled_strategies:
+                print(f"== {name} / {strat} =="); _print_dict(MLRuntime(cfg, Store(p), strat).report())
+    return 0
+
+
 def cmd_status(cfg, a) -> int:
     from .store import Store
     for name in cfg.exchanges:
@@ -226,7 +262,11 @@ def main(argv: list[str] | None = None) -> int:
         if nm == "validate":
             q.add_argument("--fast", action="store_true", help="sem walk-forward")
             q.add_argument("--strategy", choices=["trend", "meanrev"], help="valida uma estratégia sozinha")
-    sub.add_parser("report")
+    sub.add_parser("report"); sub.add_parser("ml-report")
+    mt = sub.add_parser("ml-train")
+    mt.add_argument("--strategy", default="trend", choices=["trend", "meanrev"])
+    mt.add_argument("--exchange", default="binance", choices=["binance", "okx"])
+    mt.add_argument("--symbols"); mt.add_argument("--days", type=int, default=1095); mt.add_argument("--csv-dir")
     st = sub.add_parser("status"); st.add_argument("-n", type=int, default=15)
     sub.add_parser("halt"); sub.add_parser("resume")
     a = ap.parse_args(argv)
@@ -237,7 +277,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Erro de configuração: {e}", file=sys.stderr)
         return 2
     return {"run": cmd_run, "check": cmd_check, "backtest": cmd_backtest, "status": cmd_status, "portfolio": cmd_portfolio, "walkforward": cmd_walkforward,
-            "validate": cmd_validate, "report": cmd_report,
+            "validate": cmd_validate, "report": cmd_report, "ml-train": cmd_ml_train, "ml-report": cmd_ml_report,
             "halt": cmd_halt, "resume": cmd_resume}[a.cmd](cfg, a)
 
 

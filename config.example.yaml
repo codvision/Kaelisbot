@@ -60,6 +60,11 @@ meanrev:                      # reversão à média para mercado lateral (long-o
   max_hold_bars: 24
   trend_floor_pct: 8
 
+ml:                           # meta-labeling (Fase 5) — comece em `shadow` e só vá a `active` após 8 semanas
+  mode: "off"                 # "off" (entre aspas) | shadow (registra, não age) | active (filtra sinais fracos)
+  model_dir: models
+  min_events: 150             # recusa treinar com menos eventos que isto
+
 risk:
   risk_per_trade_pct: 1.0     # % do capital arriscado por operação (até o stop)
   max_position_pct: 25        # máx. % do capital em uma posição

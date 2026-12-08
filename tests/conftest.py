@@ -12,7 +12,7 @@ def make_trend(n=500, seed=1, drift=0.0015, vol=0.004, start=100.0):
     high = np.maximum(open_, close) * (1 + np.abs(rng.normal(0, 0.002, n)))
     low = np.minimum(open_, close) * (1 - np.abs(rng.normal(0, 0.002, n)))
     ts = (np.arange(n) * 3600_000 + 1_600_000_000_000).astype("int64")
-    return pd.DataFrame({"ts": ts, "open": open_, "high": high, "low": low, "close": close, "volume": 1.0})
+    return pd.DataFrame({"ts": ts, "open": open_, "high": high, "low": low, "close": close, "volume": rng.uniform(0.5, 1.5, n)})
 
 
 class FakeClient:

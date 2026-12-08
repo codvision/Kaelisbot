@@ -19,6 +19,7 @@ class Position:
     atr: float
     opened_at: float
     strategy: str = "trend"
+    ml_p: float = -1.0   # probabilidade do modelo na entrada (-1 = sem modelo)
     stop_order_id: str = ""       # id do stop nativo na exchange
     stop_order_price: float = 0.0
     stop_order_ts: float = 0.0

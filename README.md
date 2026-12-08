@@ -35,6 +35,19 @@ python -m kaelisbot status | halt | resume
 ```
 `halt` bloqueia novas entradas (posições continuam protegidas). Alertas opcionais no Telegram (`.env`).
 
+## Fases de evolução (ver ROADMAP.md)
+Fases 0-5 implementadas. Comandos úteis:
+```bash
+python -m kaelisbot validate --days 730                  # critérios de promoção (PASS/FAIL), custos 2x, Monte Carlo, walk-forward
+python -m kaelisbot validate --strategy meanrev --fast   # uma estratégia sozinha
+python -m kaelisbot report                               # real/paper vs. esperado + slippage medido
+pip install -r requirements-ml.txt
+python -m kaelisbot ml-train --days 1095                 # treina e valida (purged k-fold) o filtro de sinais
+python -m kaelisbot ml-report                            # evidência do modo sombra
+```
+Retreino mensal (cron): `0 4 1 * * cd /opt/kaelisbot && .venv/bin/python -m kaelisbot ml-train >> logs/ml.log 2>&1`.
+`ml.mode` e `enabled_strategies: [trend, meanrev]` vêm **desligados**: ative um de cada vez, só depois do `validate` e de semanas em paper.
+
 ## Limitações — leia antes de usar dinheiro real
 - **Sem garantia de lucro.** Nenhuma estratégia ganha sempre; backtests não preveem o futuro. Comece com valor que você aceite perder.
 - **Stop nativo**: ao comprar, o bot cria um stop-loss na própria exchange (Binance `STOP_LOSS_LIMIT`, OKX condicional) e o move junto com o trailing. Se o bot cair, o stop continua valendo. O stop por software segue ativo como reserva (se o preço furar o nativo em 1%, vende a mercado). Num gap violento, a ordem limite da Binance pode não executar; por isso o reserva existe.

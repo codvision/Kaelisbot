@@ -16,6 +16,7 @@ from . import indicators as ind
 from .config import Config
 from .exchange import BaseExchange, Fill, build_exchange, new_client_id, tf_seconds
 from .control import TelegramControl
+from .ml.runtime import MLRuntime
 from .notify import Notifier
 from .risk import RiskManager, utc_day
 from .store import Position, Store
@@ -41,6 +42,8 @@ class Engine:
         self._warned: dict[str, bool] = {}
         self._slip_alert = 0.0
         self._rets: dict = {}  # retornos recentes por par (correlação)
+        self._ref_df = None
+        self._ml: dict[str, MLRuntime] = {}
         self.commands: queue.Queue[str] = queue.Queue()  # comandos externos (Telegram), executados na thread do engine
         self.last_ok = time.time()
 
@@ -143,6 +146,11 @@ class Engine:
         if now - self._last_snapshot > 300:
             self.store.add_equity(now, equity)
             self._last_snapshot = now
+
+    def ml(self, strategy: str) -> MLRuntime:
+        if strategy not in self._ml:
+            self._ml[strategy] = MLRuntime(self.cfg, self.store, strategy)
+        return self._ml[strategy]
 
     def _strat(self, pos: Position):
         return self.strategies.get(pos.strategy) or self.strategy
@@ -287,8 +295,10 @@ class Engine:
     def _risk_context(self, sym: str, df) -> tuple[float, str]:
         """(multiplicador de risco, motivo de bloqueio). Referência = BTC por padrão. Falha de dados => sem ajuste."""
         r = self.cfg.risk
+        self._ref_df = None
         try:
             ref = df if r.reference_symbol == sym else self.ex.closed_candles(r.reference_symbol, self.tf, 300)
+            self._ref_df = ref
             close = ref["close"]
             bpy = ad.bars_per_year(tf_seconds(self.tf))
             vol = float(ad.vol_series(close, ad.VOL_WIN, bpy).iloc[-1])
@@ -346,6 +356,24 @@ class Engine:
         if block:
             log.info("%s %s: entrada bloqueada — %s", self.name, sym, block)
             return
+        ml_p = -1.0
+        if self.cfg.ml.mode != "off" and df is not None and self._ref_df is not None:
+            rt = self.ml(sig.strategy)
+            if rt.available:
+                bad = rt.check_health()
+                if bad:
+                    rt.disable(bad)
+                    self.notify.send(f"🤖 ML ({sig.strategy}) desligado automaticamente: {bad}. Voltando só às regras.")
+                mode = rt.effective_mode(now)
+                if mode != "off":
+                    p = rt.score(df, self._ref_df, now)
+                    if p is not None:
+                        ml_p = p
+                        log.info("%s %s: ML[%s] p=%.2f (limiar %.2f)", self.name, sym, mode, p, rt.art["threshold"])
+                        if mode == "active" and p < rt.art["threshold"]:
+                            self.store.set("ml_skips", (self.store.get("ml_skips") or 0) + 1)
+                            log.info("%s %s: ML barrou o sinal fraco", self.name, sym)
+                            return
         amount, why = self.risk.position_size(equity, self.available(), tk.ask, stop,
                                               invested=sum(p.entry_cost for p in positions.values()),
                                               risk_mult=mult, cluster_risk_pct=self._cluster_risk(sym, equity))
@@ -361,7 +389,7 @@ class Engine:
         cids = [cid]
         # grava a INTENÇÃO antes de enviar: se o processo cair, a reinicialização consulta a exchange pelos cids
         self.store.set(f"intent:{sym}", {"side": "buy", "cid": cid, "cids": cids, "ts": now, "stop": stop,
-                                         "atr": sig.atr, "reason": sig.reason, "strategy": sig.strategy})
+                                         "atr": sig.atr, "reason": sig.reason, "strategy": sig.strategy, "ml_p": ml_p})
         try:
             fill = self._execute_entry(sym, amount, tk, signal_close, cids, sym_intent=f"intent:{sym}")
         except Exception as ex_:  # noqa: BLE001
@@ -374,7 +402,7 @@ class Engine:
             self.store.delete(f"intent:{sym}")
             log.info("%s %s: entrada não executada", self.name, sym)
             return
-        self._open_position(sym, fill, stop, sig.atr, sig.reason, now, ref=tk.ask, strategy=sig.strategy)
+        self._open_position(sym, fill, stop, sig.atr, sig.reason, now, ref=tk.ask, strategy=sig.strategy, ml_p=ml_p)
         self.store.delete(f"intent:{sym}")
 
     def _execute_entry(self, sym: str, amount: float, tk, signal_close: float, cids: list[str], sym_intent: str) -> Fill | None:
@@ -415,11 +443,11 @@ class Engine:
                 self._slip_alert = time.time()
                 self.notify.send(f"⚠️ {self.name}: slippage médio de {kind} {sum(vals)/len(vals):.1f} bps (> {limit:.0f} bps assumidos). Revise custos/liquidez.")
 
-    def _open_position(self, sym: str, fill: Fill, stop: float, atr: float, reason: str, now: float, ref: float = 0.0, strategy: str = "trend") -> None:
+    def _open_position(self, sym: str, fill: Fill, stop: float, atr: float, reason: str, now: float, ref: float = 0.0, strategy: str = "trend", ml_p: float = -1.0) -> None:
         self._track_slip("buy", ref, fill.price)
         if fill.price - stop <= 0:
             stop = fill.price * (1 - self.cfg.risk.min_stop_pct / 100)
-        pos = Position(sym, fill.amount, fill.price, fill.quote, stop, fill.price, atr, now, strategy)
+        pos = Position(sym, fill.amount, fill.price, fill.quote, stop, fill.price, atr, now, strategy, ml_p)
         self.store.save_position(pos)  # persiste ANTES de qualquer outra coisa
         self.store.add_trade(now, sym, "buy", fill.amount, fill.price, fill.fee_quote, 0.0, reason, strategy)
         self.notify.send(f"🟢 COMPRA {self.name} {sym} qtd={fill.amount:.6g} @ {fill.price:.6g} stop={stop:.6g} ({reason})")
@@ -450,7 +478,7 @@ class Engine:
             state = "filled" if fill else "none"
             if state == "filled" and fill and it["side"] == "buy" and not self.store.positions().get(sym):
                 log.warning("%s %s: compra recuperada pelo clientOrderId", self.name, sym)
-                self._open_position(sym, fill, it["stop"], it["atr"], it["reason"] + " (recuperada)", it["ts"], strategy=it.get("strategy", "trend"))
+                self._open_position(sym, fill, it["stop"], it["atr"], it["reason"] + " (recuperada)", it["ts"], strategy=it.get("strategy", "trend"), ml_p=it.get("ml_p", -1.0))
             elif state == "filled" and fill and it["side"] == "sell" and (pos := self.store.positions().get(sym)):
                 log.warning("%s %s: venda recuperada pelo clientOrderId", self.name, sym)
                 self._record_exit(sym, pos, fill, it["reason"])
@@ -506,6 +534,8 @@ class Engine:
             self.store.save_position(pos)
         else:
             self.store.delete_position(sym)
+            if pos.ml_p >= 0:
+                self.ml(pos.strategy).record_outcome(pos.ml_p, pnl > 0)
         icon = "✅" if pnl >= 0 else "🔻"
         self.notify.send(f"{icon} VENDA {self.name} {sym} @ {fill.price:.6g} pnl={pnl:+.2f} {self.xcfg.quote} ({reason})")
 

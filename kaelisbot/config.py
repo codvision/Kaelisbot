@@ -103,6 +103,21 @@ class ExecutionCfg:
 
 
 @dataclass
+class MLCfg:
+    """Meta-labeling: um modelo estima a chance de CADA sinal da estratégia dar certo e só FILTRA (nunca cria sinal,
+    nunca aumenta risco). off -> shadow (registra sem agir) -> active (filtra; exige 8 semanas de sombra)."""
+    mode: str = "off"
+    model_dir: str = "models"
+    margin: float = 0.05             # limiar = taxa de acerto do treino + margem
+    folds: int = 5
+    embargo_bars: int = 24
+    min_events: int = 150            # abaixo disso o treino é recusado (amostra pequena = autoengano)
+    shadow_min_days: int = 56
+    drift_window: int = 30
+    max_auc_drop: float = 0.03       # retreino só substitui o modelo se não for pior que isto (AUC OOS)
+
+
+@dataclass
 class ExchangeCfg:
     enabled: bool = True
     testnet: bool = False
@@ -121,6 +136,7 @@ class Config:
     strategy: StrategyCfg = field(default_factory=StrategyCfg)
     risk: RiskCfg = field(default_factory=RiskCfg)
     meanrev: MeanRevCfg = field(default_factory=MeanRevCfg)
+    ml: MLCfg = field(default_factory=MLCfg)
     enabled_strategies: list[str] = field(default_factory=lambda: ["trend"])
     execution: ExecutionCfg = field(default_factory=ExecutionCfg)
     exchanges: dict[str, ExchangeCfg] = field(default_factory=dict)
@@ -153,6 +169,7 @@ def validate(cfg: Config) -> Config:
     need(cfg.enabled_strategies and set(cfg.enabled_strategies) <= {"trend", "meanrev"}, "enabled_strategies: use trend e/ou meanrev")
     m = cfg.meanrev
     need(m.atr_stop_mult > 0 and m.max_hold_bars >= 1, "meanrev inválido")
+    need(cfg.ml.mode in ("off", "shadow", "active") and cfg.ml.folds >= 3 and cfg.ml.min_events >= 30, "ml: valores inválidos")
     need(0 < cfg.risk.weight_floor <= 1 and 0 < cfg.risk.new_strategy_weight <= 1, "pesos de estratégia em (0, 1]")
     r, s, c = cfg.risk, cfg.strategy, cfg.costs
     need(0 < r.risk_per_trade_pct <= 5, "risk_per_trade_pct deve estar em (0, 5]")
@@ -197,11 +214,14 @@ def config_from_dict(raw: dict[str, Any]) -> Config:
         "strategy": _build(StrategyCfg, raw.pop("strategy", None), "strategy"),
         "risk": _build(RiskCfg, raw.pop("risk", None), "risk"),
         "meanrev": _build(MeanRevCfg, raw.pop("meanrev", None), "meanrev"),
+        "ml": _build(MLCfg, raw.pop("ml", None), "ml"),
         "execution": _build(ExecutionCfg, raw.pop("execution", None), "execution"),
     }
     exchanges = {
         name: _build(ExchangeCfg, body, f"exchanges.{name}")
         for name, body in (raw.pop("exchanges", None) or {}).items()
     }
+    if sub["ml"].mode is False:   # YAML 1.1 lê `off` sem aspas como False
+        sub["ml"].mode = "off"
     top = _build(Config, {**raw, **sub, "exchanges": exchanges}, "raiz")
     return validate(top)
