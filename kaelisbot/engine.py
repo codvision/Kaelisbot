@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 import logging
+import os
 import signal
+import urllib.request
 import threading
 import time
 from pathlib import Path
 
 from .config import Config
-from .exchange import BaseExchange, build_exchange, tf_seconds
+from .exchange import BaseExchange, Fill, build_exchange, new_client_id, tf_seconds
 from .notify import Notifier
 from .risk import RiskManager, utc_day
 from .store import Position, Store
@@ -30,6 +32,8 @@ class Engine:
         self._last_snapshot = 0.0
         self._last_reason = ""
         self._started = False
+        self._warned: dict[str, bool] = {}
+        self.last_ok = time.time()
 
     # ---------- inicialização ----------
     def start(self) -> None:
@@ -43,6 +47,7 @@ class Engine:
                 raise RuntimeError(f"{self.name}: sem saldo {self.xcfg.quote} disponível")
             self.store.set("start_capital", cap)
             log.info("%s: capital do bot = %.2f %s", self.name, cap, self.xcfg.quote)
+        self._resolve_intents()
         self._reconcile()
         self._started = True
         self.notify.send(f"{self.name} iniciado ({self.cfg.mode}) | pares: {', '.join(self.xcfg.symbols)}")
@@ -50,7 +55,7 @@ class Engine:
     def _reconcile(self) -> None:
         """Confere posições gravadas com o saldo real (ex.: você vendeu manualmente)."""
         for sym, pos in self.store.positions().items():
-            have = self.ex.free_base(sym)
+            have = self.ex.held_base(sym)
             if have >= pos.amount * 0.97:
                 continue
             px = self.ex.ticker(sym).last
@@ -120,19 +125,66 @@ class Engine:
 
     def _manage_open(self, now: float) -> dict[str, float]:
         prices: dict[str, float] = {}
+        e = self.cfg.execution
         for sym, pos in self.store.positions().items():
             try:
                 tk = self.ex.ticker(sym)
-            except Exception as e:  # noqa: BLE001
-                log.warning("%s %s: sem preço (%s)", self.name, sym, type(e).__name__)
+            except Exception as ex_:  # noqa: BLE001
+                log.warning("%s %s: sem preço (%s)", self.name, sym, type(ex_).__name__)
                 continue
             prices[sym] = tk.last
             pos.highest = max(pos.highest, tk.last)
             pos.stop = self.strategy.trail(pos.stop, pos.highest, pos.atr)
             self.store.save_position(pos)
-            if tk.bid <= pos.stop:
-                self._close(sym, "stop")
+            try:
+                if e.native_stops and self._sync_native_stop(sym, pos, now):
+                    continue  # stop nativo executou e a posição foi encerrada
+            except Exception as ex_:  # noqa: BLE001
+                log.error("%s %s: erro no stop nativo: %s", self.name, sym, ex_)
+            # stop por software: é o único se não há ordem nativa; senão é "backstop" (gap / limite não executado)
+            trigger = pos.stop * (1 - e.backstop_gap_pct / 100) if pos.stop_order_id else pos.stop
+            if tk.bid <= trigger:
+                self._close(sym, "stop" if not pos.stop_order_id else "stop_backstop")
         return prices
+
+    def _sync_native_stop(self, sym: str, pos: Position, now: float) -> bool:
+        """Mantém o stop na exchange alinhado ao stop do bot. True se o stop executou (posição fechada)."""
+        e = self.cfg.execution
+        if pos.stop_order_id:
+            state, fill = self.ex.stop_status(sym, pos.stop_order_id)
+            if state == "filled" and fill:
+                self._record_exit(sym, pos, fill, "native_stop")
+                return True
+            if state == "gone":
+                log.warning("%s %s: stop nativo sumiu; recriando", self.name, sym)
+                pos.stop_order_id = ""
+                self.store.save_position(pos)
+        moved = pos.stop >= pos.stop_order_price * (1 + e.stop_min_step_pct / 100)
+        if pos.stop_order_id and not (moved and now - pos.stop_order_ts >= e.stop_update_seconds):
+            return False
+        if pos.stop_order_id:  # trailing: cancela o antigo e cria o novo
+            fill = self.ex.cancel_stop(sym, pos.stop_order_id)
+            if fill:
+                self._record_exit(sym, pos, fill, "native_stop")
+                return True
+            pos.stop_order_id = ""
+            self.store.save_position(pos)
+        if now - pos.stop_order_ts < 10:  # evita martelar a API se a criação estiver falhando
+            return False
+        pos.stop_order_ts = now
+        try:
+            pos.stop_order_id = self.ex.place_stop(sym, pos.amount, pos.stop)
+            pos.stop_order_price = pos.stop
+        except Exception as ex_:  # noqa: BLE001
+            self.store.save_position(pos)
+            log.error("%s %s: falha ao criar stop nativo: %s", self.name, sym, ex_)
+            if not self._warned.get(sym):
+                self._warned[sym] = True
+                self.notify.send(f"⚠️ {self.name} {sym}: stop NATIVO não criado ({type(ex_).__name__}); só stop por software ativo")
+            return False
+        self._warned.pop(sym, None)
+        self.store.save_position(pos)
+        return False
 
     def _analyze(self, sym: str, now: float, allow_entries: bool) -> None:
         tfs = tf_seconds(self.tf)
@@ -150,6 +202,8 @@ class Engine:
 
         row = self.strategy.prepare(df).iloc[-1]
         pos = self.store.positions().get(sym)
+        if allow_entries and not pos and not self._data_ok(df, sym):
+            return
         if pos:
             pos.atr = float(row["atr"])
             pos.highest = max(pos.highest, float(row["high"]))
@@ -161,6 +215,19 @@ class Engine:
             sig = self.strategy.entry(row)
             if sig:
                 self._enter(sym, float(row["close"]), sig, now)
+
+    def _data_ok(self, df, sym: str) -> bool:
+        """Barra entradas com dados suspeitos: buracos nos candles ou preço ao vivo muito longe do último fechamento."""
+        step = tf_seconds(self.tf) * 1000
+        tail = df["ts"].iloc[-60:]
+        if not (tail.diff().dropna() == step).all():
+            log.warning("%s %s: candles com buracos; sem novas entradas neste ciclo", self.name, sym)
+            return False
+        last, close = self.ex.ticker(sym).last, float(df["close"].iloc[-1])
+        if close <= 0 or abs(last / close - 1) > 0.2:
+            log.warning("%s %s: preço %.6g incoerente com candle %.6g; ignorando", self.name, sym, last, close)
+            return False
+        return True
 
     # ---------- ordens ----------
     def _enter(self, sym: str, signal_close: float, sig: EntrySignal, now: float) -> None:
@@ -186,16 +253,49 @@ class Engine:
         if amount <= 0 or amount < self.ex.min_amount(sym) or amount * tk.ask < self.ex.min_cost(sym) * 1.02:
             log.info("%s %s: ordem inviável (%s, qtd=%s)", self.name, sym, why, amount)
             return
+        cid = new_client_id()
+        # grava a INTENÇÃO antes de enviar: se o processo cair, a reinicialização consulta a exchange pelo cid
+        self.store.set(f"intent:{sym}", {"side": "buy", "cid": cid, "ts": now, "stop": stop, "atr": sig.atr, "reason": sig.reason})
         try:
-            fill = self.ex.buy(sym, amount, tk.ask)
+            fill = self.ex.buy(sym, amount, tk.ask, client_id=cid)
         except Exception as e:  # noqa: BLE001
-            log.error("%s %s: compra falhou: %s", self.name, sym, e)
-            self.notify.send(f"⚠️ {self.name} {sym}: compra falhou ({type(e).__name__})")
+            log.error("%s %s: compra falhou/incerta: %s", self.name, sym, e)
+            self._resolve_intents(only=sym)  # pode ter executado mesmo com erro de rede
+            if not self.store.positions().get(sym):
+                self.notify.send(f"⚠️ {self.name} {sym}: compra falhou ({type(e).__name__})")
             return
-        pos = Position(sym, fill.amount, fill.price, fill.quote, stop, max(fill.price, tk.last), sig.atr, now)
+        self._open_position(sym, fill, stop, sig.atr, sig.reason, now)
+        self.store.delete(f"intent:{sym}")
+
+    def _open_position(self, sym: str, fill: Fill, stop: float, atr: float, reason: str, now: float) -> None:
+        if fill.price - stop <= 0:
+            stop = fill.price * (1 - self.cfg.risk.min_stop_pct / 100)
+        pos = Position(sym, fill.amount, fill.price, fill.quote, stop, fill.price, atr, now)
         self.store.save_position(pos)  # persiste ANTES de qualquer outra coisa
-        self.store.add_trade(now, sym, "buy", fill.amount, fill.price, fill.fee_quote, 0.0, sig.reason)
-        self.notify.send(f"🟢 COMPRA {self.name} {sym} qtd={fill.amount:.6g} @ {fill.price:.6g} stop={stop:.6g} ({sig.reason})")
+        self.store.add_trade(now, sym, "buy", fill.amount, fill.price, fill.fee_quote, 0.0, reason)
+        self.notify.send(f"🟢 COMPRA {self.name} {sym} qtd={fill.amount:.6g} @ {fill.price:.6g} stop={stop:.6g} ({reason})")
+        if self.cfg.execution.native_stops:
+            try:
+                self._sync_native_stop(sym, pos, now)
+            except Exception as e:  # noqa: BLE001
+                log.error("%s %s: stop nativo pós-compra falhou: %s", self.name, sym, e)
+
+    def _resolve_intents(self, only: str | None = None) -> None:
+        """Fecha a brecha 'ordem enviada, estado não gravado': consulta a exchange pelo clientOrderId."""
+        for sym in self.xcfg.symbols:
+            if only and sym != only:
+                continue
+            it = self.store.get(f"intent:{sym}")
+            if not it:
+                continue
+            state, fill = self.ex.find_order(sym, it["cid"])
+            if state == "filled" and fill and it["side"] == "buy" and not self.store.positions().get(sym):
+                log.warning("%s %s: compra recuperada pelo clientOrderId", self.name, sym)
+                self._open_position(sym, fill, it["stop"], it["atr"], it["reason"] + " (recuperada)", it["ts"])
+            elif state == "filled" and fill and it["side"] == "sell" and (pos := self.store.positions().get(sym)):
+                log.warning("%s %s: venda recuperada pelo clientOrderId", self.name, sym)
+                self._record_exit(sym, pos, fill, it["reason"])
+            self.store.delete(f"intent:{sym}")
 
     def _close(self, sym: str, reason: str) -> None:
         pos = self.store.positions().get(sym)
@@ -209,21 +309,40 @@ class Engine:
             self.store.delete_position(sym)
             self.notify.send(f"⚠️ {sym}: posição abaixo do mínimo da exchange; baixada contabilmente")
             return
+        cid = new_client_id()
         try:
-            fill = self.ex.sell(sym, pos.amount)
+            if pos.stop_order_id:  # libera a quantidade travada pelo stop nativo (ou descobre que já executou)
+                done = self.ex.cancel_stop(sym, pos.stop_order_id)
+                pos.stop_order_id = ""
+                self.store.save_position(pos)
+                if done:
+                    self._record_exit(sym, pos, done, "native_stop")
+                    return
+            self.store.set(f"intent:{sym}", {"side": "sell", "cid": cid, "ts": now, "reason": reason})
+            fill = self.ex.sell(sym, pos.amount, client_id=cid)
         except Exception as e:  # noqa: BLE001
             n = self._sell_fail[sym] = self._sell_fail.get(sym, 0) + 1
             log.error("%s %s: VENDA falhou (%d): %s", self.name, sym, n, e)
+            try:
+                self._resolve_intents(only=sym)  # talvez tenha executado
+            except Exception as e2:  # noqa: BLE001
+                log.error("%s %s: não consegui resolver intenção: %s", self.name, sym, e2)
             if n in (1, 3, 10):
                 self.notify.send(f"🚨 {self.name} {sym}: VENDA falhou {n}x ({reason}): {e}")
             return
         self._sell_fail.pop(sym, None)
-        ratio = min(1.0, fill.amount / pos.amount)
+        self.store.delete(f"intent:{sym}")
+        self._record_exit(sym, pos, fill, reason)
+
+    def _record_exit(self, sym: str, pos: Position, fill: Fill, reason: str) -> None:
+        """Contabiliza uma saída (inclusive parcial) e atualiza/remove a posição."""
+        ratio = min(1.0, fill.amount / pos.amount) if pos.amount else 1.0
         pnl = (fill.quote - fill.fee_quote) - pos.entry_cost * ratio
-        self.store.add_trade(now, sym, "sell", fill.amount, fill.price, fill.fee_quote, pnl, reason)
-        if ratio < 0.999 and (pos.amount - fill.amount) * fill.price >= self.ex.min_cost(sym):
-            pos.amount -= fill.amount
-            pos.entry_cost *= 1 - ratio
+        self.store.add_trade(time.time(), sym, "sell", fill.amount, fill.price, fill.fee_quote, pnl, reason)
+        remaining = pos.amount - fill.amount
+        if ratio < 0.999 and remaining * fill.price >= self.ex.min_cost(sym):
+            pos.amount, pos.entry_cost = remaining, pos.entry_cost * (1 - ratio)
+            pos.stop_order_id, pos.stop_order_price = "", 0.0  # quantidade mudou: recriar o stop
             self.store.save_position(pos)
         else:
             self.store.delete_position(sym)
@@ -244,8 +363,10 @@ def run_forever(cfg: Config) -> None:
         while not stop.is_set():
             try:
                 if eng is None:
-                    eng = Engine(name, cfg, build_exchange(name, cfg.exchanges[name], cfg.mode, cfg.costs, store), store, notifier)
+                    eng = Engine(name, cfg, build_exchange(name, cfg.exchanges[name], cfg.mode, cfg.costs, store, cfg.execution), store, notifier)
                 eng.tick()
+                eng.last_ok = time.time()
+                engines[name] = eng
                 fails = 0
             except Exception as e:  # noqa: BLE001
                 fails += 1
@@ -255,6 +376,7 @@ def run_forever(cfg: Config) -> None:
                 stop.wait(min(300, 2 ** min(fails, 8)))
             stop.wait(cfg.loop_seconds)
 
+    engines: dict[str, Engine] = {}
     threads = [threading.Thread(target=worker, args=(n,), name=n, daemon=True)
                for n, x in cfg.exchanges.items() if x.enabled]
     if not threads:
@@ -262,7 +384,14 @@ def run_forever(cfg: Config) -> None:
     log.info("Kaelisbot iniciado | modo=%s | exchanges=%s", cfg.mode, [t.name for t in threads])
     for t in threads:
         t.start()
-    stop.wait()
+    hb = os.environ.get("HEARTBEAT_URL")  # ex.: healthchecks.io — avisa se o bot parar
+    while not stop.wait(60):
+        healthy = len(engines) == len(threads) and all(time.time() - e.last_ok < max(120, cfg.loop_seconds * 6) for e in engines.values())
+        if hb and healthy:
+            try:
+                urllib.request.urlopen(hb, timeout=10).read()
+            except Exception as e:  # noqa: BLE001
+                log.warning("heartbeat falhou: %s", type(e).__name__)
     log.info("encerrando… (posições abertas permanecem salvas no estado)")
     for t in threads:
         t.join(timeout=15)

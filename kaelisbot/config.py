@@ -51,6 +51,15 @@ class RiskCfg:
 
 
 @dataclass
+class ExecutionCfg:
+    native_stops: bool = True          # stop-loss como ordem na própria exchange
+    stop_limit_buffer_pct: float = 0.8  # Binance: limite abaixo do gatilho, para garantir execução
+    stop_min_step_pct: float = 0.15     # só move o stop nativo se subiu pelo menos isto
+    stop_update_seconds: float = 30.0   # intervalo mínimo entre ajustes do stop nativo
+    backstop_gap_pct: float = 1.0       # stop por software dispara se preço furar o nativo em X%
+
+
+@dataclass
 class ExchangeCfg:
     enabled: bool = True
     testnet: bool = False
@@ -68,6 +77,7 @@ class Config:
     costs: CostsCfg = field(default_factory=CostsCfg)
     strategy: StrategyCfg = field(default_factory=StrategyCfg)
     risk: RiskCfg = field(default_factory=RiskCfg)
+    execution: ExecutionCfg = field(default_factory=ExecutionCfg)
     exchanges: dict[str, ExchangeCfg] = field(default_factory=dict)
 
     @property
@@ -106,6 +116,9 @@ def validate(cfg: Config) -> Config:
     need(0 <= c.fee_pct < 2 and 0 <= c.slippage_pct < 2, "fee_pct/slippage_pct inválidos")
     need(s.ema_fast < s.ema_slow < s.ema_trend <= 250, "exige ema_fast < ema_slow < ema_trend <= 250")
     need(s.atr_stop_mult > 0, "atr_stop_mult > 0")
+    e = cfg.execution
+    need(0 < e.stop_limit_buffer_pct <= 5 and e.stop_min_step_pct >= 0 and e.stop_update_seconds >= 5
+         and 0 < e.backstop_gap_pct <= 10, "execution: valores inválidos")
     for name, ex in cfg.exchanges.items():
         need(name in SUPPORTED_EXCHANGES, f"exchange não suportada: {name}")
         need(ex.capital > 0, f"{name}.capital > 0")
@@ -129,6 +142,7 @@ def config_from_dict(raw: dict[str, Any]) -> Config:
         "costs": _build(CostsCfg, raw.pop("costs", None), "costs"),
         "strategy": _build(StrategyCfg, raw.pop("strategy", None), "strategy"),
         "risk": _build(RiskCfg, raw.pop("risk", None), "risk"),
+        "execution": _build(ExecutionCfg, raw.pop("execution", None), "execution"),
     }
     exchanges = {
         name: _build(ExchangeCfg, body, f"exchanges.{name}")

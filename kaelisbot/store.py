@@ -18,6 +18,9 @@ class Position:
     highest: float
     atr: float
     opened_at: float
+    stop_order_id: str = ""       # id do stop nativo na exchange
+    stop_order_price: float = 0.0
+    stop_order_ts: float = 0.0
 
 
 class Store:

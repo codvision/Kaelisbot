@@ -5,12 +5,13 @@ import logging
 import math
 import os
 import time
+import uuid
 from dataclasses import dataclass
 
 import ccxt
 import pandas as pd
 
-from .config import CostsCfg, ExchangeCfg
+from .config import CostsCfg, ExchangeCfg, ExecutionCfg
 from .store import Store
 
 log = logging.getLogger("kaelisbot.exchange")
@@ -36,6 +37,11 @@ class Fill:
     quote: float       # buy: quote bruto gasto | sell: quote bruto recebido
     fee_quote: float   # taxa total convertida em quote
     order_id: str = ""
+
+
+def new_client_id() -> str:
+    """ID alfanumérico (<=32) aceito por Binance e OKX; gravado ANTES de enviar a ordem."""
+    return "kb" + uuid.uuid4().hex[:24]
 
 
 def tf_seconds(tf: str) -> int:
@@ -121,34 +127,64 @@ class BaseExchange:
     # a implementar
     def free_quote(self) -> float: raise NotImplementedError
     def free_base(self, symbol: str) -> float: raise NotImplementedError
-    def buy(self, symbol: str, amount: float, ref_price: float) -> Fill: raise NotImplementedError
-    def sell(self, symbol: str, amount: float) -> Fill: raise NotImplementedError
+    def held_base(self, symbol: str) -> float:
+        """Base total (livre + travado em ordens, ex.: stop nativo)."""
+        raise NotImplementedError
+    def buy(self, symbol: str, amount: float, ref_price: float, client_id: str | None = None) -> Fill: raise NotImplementedError
+    def sell(self, symbol: str, amount: float, client_id: str | None = None) -> Fill: raise NotImplementedError
+    def find_order(self, symbol: str, client_id: str) -> tuple[str, Fill | None]:
+        """Consulta ordem pelo clientOrderId -> ('filled', Fill) | ('none', None). Ordem aberta é cancelada."""
+        raise NotImplementedError
+    def place_stop(self, symbol: str, amount: float, stop_price: float) -> str: raise NotImplementedError
+    def stop_status(self, symbol: str, order_id: str) -> tuple[str, Fill | None]:
+        """('open'|'filled'|'gone', Fill|None)"""
+        raise NotImplementedError
+    def cancel_stop(self, symbol: str, order_id: str) -> Fill | None:
+        """Cancela o stop. Se ele já tinha executado, devolve o Fill (e nada foi cancelado)."""
+        raise NotImplementedError
 
 
 class LiveExchange(BaseExchange):
-    def __init__(self, name: str, cfg: ExchangeCfg, costs: CostsCfg):
-        key_env, sec_env, pass_env = ENV_KEYS[name]
-        key, sec = os.environ.get(key_env), os.environ.get(sec_env)
-        if not key or not sec:
-            raise RuntimeError(f"defina {key_env} e {sec_env} no ambiente (.env)")
-        params = {"apiKey": key, "secret": sec, "enableRateLimit": True,
-                  "options": {"defaultType": "spot", "adjustForTimeDifference": True}}
-        if pass_env:
-            pw = os.environ.get(pass_env)
-            if not pw:
-                raise RuntimeError(f"defina {pass_env} no ambiente (.env)")
-            params["password"] = pw
-        client = getattr(ccxt, name)(params)
-        if cfg.testnet:
-            client.set_sandbox_mode(True)
+    def __init__(self, name: str, cfg: ExchangeCfg, costs: CostsCfg, execution: ExecutionCfg | None = None, client=None):
+        self.costs, self.execution = costs, execution or ExecutionCfg()
+        if client is None:
+            key_env, sec_env, pass_env = ENV_KEYS[name]
+            key, sec = os.environ.get(key_env), os.environ.get(sec_env)
+            if not key or not sec:
+                raise RuntimeError(f"defina {key_env} e {sec_env} no ambiente (.env)")
+            params = {"apiKey": key, "secret": sec, "enableRateLimit": True,
+                      "options": {"defaultType": "spot", "adjustForTimeDifference": True}}
+            if pass_env:
+                pw = os.environ.get(pass_env)
+                if not pw:
+                    raise RuntimeError(f"defina {pass_env} no ambiente (.env)")
+                params["password"] = pw
+            client = getattr(ccxt, name)(params)
+            if cfg.testnet:
+                client.set_sandbox_mode(True)
         super().__init__(name, cfg, client)
-        self.costs = costs
+
+    # ---- saldos ----
+    def _balance(self) -> dict:
+        return self._retry(self.client.fetch_balance)
 
     def free_quote(self) -> float:
-        return float(self._retry(self.client.fetch_balance)["free"].get(self.quote, 0.0) or 0.0)
+        return float(self._balance()["free"].get(self.quote, 0.0) or 0.0)
 
     def free_base(self, symbol: str) -> float:
-        return float(self._retry(self.client.fetch_balance)["free"].get(self.base(symbol), 0.0) or 0.0)
+        return float(self._balance()["free"].get(self.base(symbol), 0.0) or 0.0)
+
+    def held_base(self, symbol: str) -> float:
+        return float(self._balance()["total"].get(self.base(symbol), 0.0) or 0.0)
+
+    # ---- ordens ----
+    def _create_params(self, client_id: str | None, extra: dict | None = None) -> dict:
+        p = dict(extra or {})
+        if client_id:
+            p["clientOrderId"] = client_id
+        if self.name == "okx":
+            p.setdefault("tdMode", "cash")  # conta spot; o padrão do ccxt seria 'cross'
+        return p
 
     def _await(self, order: dict, symbol: str) -> dict:
         """Garante ordem preenchida (ordens a mercado normalmente já retornam fechadas)."""
@@ -163,7 +199,7 @@ class LiveExchange(BaseExchange):
             return order
         raise RuntimeError(f"ordem {order.get('id')} não preenchida: {order.get('status')}")
 
-    def _fees(self, order: dict, base: str, price: float, filled: float) -> tuple[float, float]:
+    def _fees(self, order: dict, base: str, filled: float) -> tuple[float, float]:
         """(taxa_em_base, taxa_em_quote). Se a exchange não informar, estima pelo fee_pct."""
         fees = order.get("fees") or ([order["fee"]] if order.get("fee") else [])
         fb = fq = 0.0
@@ -180,33 +216,103 @@ class LiveExchange(BaseExchange):
             fb = filled * self.costs.fee_pct / 100  # estimativa conservadora
         return fb, fq
 
-    def buy(self, symbol: str, amount: float, ref_price: float) -> Fill:
-        cost = float(self.client.cost_to_precision(symbol, amount * ref_price))
-        o = self._retry(self.client.create_market_buy_order_with_cost, symbol, cost, {}, tries=1)
-        o = self._await(o, symbol)
+    def _to_fill(self, o: dict, symbol: str, side: str) -> Fill:
         filled = float(o["filled"])
-        price = float(o.get("average") or o["cost"] / filled)
-        fb, fq = self._fees(o, self.base(symbol), price, filled)
-        # taxa em base já reduz 'amount'; taxa em quote soma ao gasto total
-        return Fill(price, filled - fb, float(o["cost"]) + fq, fb * price + fq, str(o["id"]))
+        cost = float(o.get("cost") or filled * float(o.get("average") or o.get("price") or 0))
+        price = float(o.get("average") or cost / filled)
+        fb, fq = self._fees(o, self.base(symbol), filled)
+        if side == "buy":
+            # taxa em base já reduz 'amount'; taxa em quote soma ao gasto total
+            return Fill(price, filled - fb, cost + fq, fb * price + fq, str(o["id"]))
+        if fq == 0 and not (o.get("fees") or o.get("fee")):
+            fq = cost * self.costs.fee_pct / 100
+        return Fill(price, filled, cost, fq, str(o["id"]))
 
-    def sell(self, symbol: str, amount: float) -> Fill:
-        free = self.free_base(symbol)
-        amount = self.round_amount(symbol, min(amount, free))
+    def buy(self, symbol: str, amount: float, ref_price: float, client_id: str | None = None) -> Fill:
+        cost = float(self.client.cost_to_precision(symbol, amount * ref_price))
+        o = self._retry(self.client.create_market_buy_order_with_cost, symbol, cost,
+                        self._create_params(client_id), tries=1)
+        return self._to_fill(self._await(o, symbol), symbol, "buy")
+
+    def sell(self, symbol: str, amount: float, client_id: str | None = None) -> Fill:
+        amount = self.round_amount(symbol, min(amount, self.free_base(symbol)))
         if amount <= 0 or amount < self.min_amount(symbol):
             raise RuntimeError(f"quantidade vendável insuficiente em {symbol}: {amount}")
-        o = self._retry(self.client.create_order, symbol, "market", "sell", amount, None, {}, tries=1)
-        o = self._await(o, symbol)
-        filled = float(o["filled"])
-        price = float(o.get("average") or o["cost"] / filled)
-        _, fq = self._fees(o, self.base(symbol), price, filled)
-        if fq == 0:
-            fq = float(o["cost"]) * self.costs.fee_pct / 100 if not (o.get("fees") or o.get("fee")) else 0.0
-        return Fill(price, filled, float(o["cost"]), fq, str(o["id"]))
+        o = self._retry(self.client.create_order, symbol, "market", "sell", amount, None,
+                        self._create_params(client_id), tries=1)
+        return self._to_fill(self._await(o, symbol), symbol, "sell")
+
+    def find_order(self, symbol: str, client_id: str) -> tuple[str, Fill | None]:
+        try:
+            o = self._retry(self.client.fetch_order, None, symbol, {"clientOrderId": client_id})
+            if o.get("status") == "open":  # nunca deixar ordem pendurada com estado incerto
+                try:
+                    self.client.cancel_order(o["id"], symbol)
+                except (ccxt.OrderNotFound, ccxt.InvalidOrder):
+                    pass
+                o = self._retry(self.client.fetch_order, o["id"], symbol)
+        except ccxt.OrderNotFound:
+            return "none", None
+        if o.get("filled"):
+            side = o.get("side") or "buy"
+            return "filled", self._to_fill(o, symbol, side)
+        return "none", None
+
+    # ---- stop nativo ----
+    def place_stop(self, symbol: str, amount: float, stop_price: float) -> str:
+        amount = self.round_amount(symbol, min(amount, self.free_base(symbol)))
+        if amount <= 0 or amount < self.min_amount(symbol):
+            raise RuntimeError(f"sem quantidade livre para stop em {symbol}")
+        cid = new_client_id()
+        trig = float(self.client.price_to_precision(symbol, stop_price))
+        if self.name == "binance":
+            lim = float(self.client.price_to_precision(symbol, stop_price * (1 - self.execution.stop_limit_buffer_pct / 100)))
+            o = self._retry(self.client.create_order, symbol, "STOP_LOSS_LIMIT", "sell", amount, lim,
+                            {"stopPrice": trig, "timeInForce": "GTC", "clientOrderId": cid}, tries=1)
+        else:  # okx: ordem condicional (algo) a mercado
+            o = self._retry(self.client.create_order, symbol, "market", "sell", amount, None,
+                            self._create_params(cid, {"stopLossPrice": trig}), tries=1)
+        return str(o["id"])
+
+    def _stop_params(self) -> dict:
+        return {"trigger": True} if self.name == "okx" else {}
+
+    def _stop_fill(self, o: dict, symbol: str) -> Fill:
+        real = (o.get("info") or {}).get("ordId") if self.name == "okx" else None
+        if real:  # OKX: o fill verdadeiro está na ordem que o algo disparou
+            try:
+                return self._to_fill(self._retry(self.client.fetch_order, real, symbol), symbol, "sell")
+            except Exception as e:  # noqa: BLE001
+                log.warning("não consegui ler fill do stop OKX (%s); estimando", type(e).__name__)
+        if o.get("filled"):
+            return self._to_fill(o, symbol, "sell")
+        amt = float(o.get("amount") or 0)
+        px = float(o.get("stopLossPrice") or o.get("triggerPrice") or o.get("price") or 0)
+        return Fill(px, amt, amt * px, amt * px * self.costs.fee_pct / 100, str(o.get("id")))
+
+    def stop_status(self, symbol: str, order_id: str) -> tuple[str, Fill | None]:
+        try:
+            o = self._retry(self.client.fetch_order, order_id, symbol, self._stop_params())
+        except ccxt.OrderNotFound:
+            return "gone", None
+        st = o.get("status")
+        if st == "closed":
+            return "filled", self._stop_fill(o, symbol)
+        if st in ("canceled", "expired", "rejected"):
+            return ("filled", self._stop_fill(o, symbol)) if o.get("filled") else ("gone", None)
+        return "open", None
+
+    def cancel_stop(self, symbol: str, order_id: str) -> Fill | None:
+        try:
+            self._retry(self.client.cancel_order, order_id, symbol, self._stop_params(), tries=2)
+            return None
+        except (ccxt.OrderNotFound, ccxt.InvalidOrder):
+            state, fill = self.stop_status(symbol, order_id)  # já executou (ou sumiu)?
+            return fill if state == "filled" else None
 
 
 class PaperExchange(BaseExchange):
-    """Simula execução com preços reais (ask/bid + slippage + taxa). Saldo persistido no Store."""
+    """Simula execução com preços reais (ask/bid + slippage + taxa). Saldo, ordens e stops persistidos no Store."""
 
     def __init__(self, name: str, cfg: ExchangeCfg, costs: CostsCfg, store: Store, client=None):
         super().__init__(name, cfg, client or public_client(name, cfg.testnet))
@@ -220,7 +326,13 @@ class PaperExchange(BaseExchange):
     def free_base(self, symbol: str) -> float:
         return float(self.store.get(f"paper_base:{symbol}", 0.0))
 
-    def buy(self, symbol: str, amount: float, ref_price: float) -> Fill:
+    held_base = free_base
+
+    def _remember(self, client_id: str | None, fill: Fill, side: str) -> None:
+        if client_id:
+            self.store.set(f"paper_order:{client_id}", {**fill.__dict__, "side": side})
+
+    def buy(self, symbol: str, amount: float, ref_price: float, client_id: str | None = None) -> Fill:
         px = self.ticker(symbol).ask * (1 + self.costs.slippage_pct / 100)
         cost = amount * px
         if cost > self.free_quote():
@@ -228,23 +340,70 @@ class PaperExchange(BaseExchange):
         fee_base = amount * self.costs.fee_pct / 100
         self.store.set("paper_quote", self.free_quote() - cost)
         self.store.set(f"paper_base:{symbol}", self.free_base(symbol) + amount - fee_base)
-        return Fill(px, amount - fee_base, cost, fee_base * px, f"paper-{time.time_ns()}")
+        fill = Fill(px, amount - fee_base, cost, fee_base * px, f"paper-{time.time_ns()}")
+        self._remember(client_id, fill, "buy")
+        return fill
 
-    def sell(self, symbol: str, amount: float) -> Fill:
-        amount = self.round_amount(symbol, min(amount, self.free_base(symbol)))
-        if amount <= 0:
-            raise RuntimeError(f"sem saldo paper em {symbol}")
-        px = self.ticker(symbol).bid * (1 - self.costs.slippage_pct / 100)
+    def _do_sell(self, symbol: str, amount: float, px: float) -> Fill:
         gross = amount * px
         fee = gross * self.costs.fee_pct / 100
-        self.store.set(f"paper_base:{symbol}", self.free_base(symbol) - amount)
+        self.store.set(f"paper_base:{symbol}", max(0.0, self.free_base(symbol) - amount))
         self.store.set("paper_quote", self.free_quote() + gross - fee)
         return Fill(px, amount, gross, fee, f"paper-{time.time_ns()}")
 
+    def sell(self, symbol: str, amount: float, client_id: str | None = None) -> Fill:
+        amount = self.round_amount(symbol, min(amount, self.free_base(symbol)))
+        if amount <= 0:
+            raise RuntimeError(f"sem saldo paper em {symbol}")
+        fill = self._do_sell(symbol, amount, self.ticker(symbol).bid * (1 - self.costs.slippage_pct / 100))
+        self._remember(client_id, fill, "sell")
+        return fill
 
-def build_exchange(name: str, cfg: ExchangeCfg, mode: str, costs: CostsCfg, store: Store) -> BaseExchange:
+    def find_order(self, symbol: str, client_id: str) -> tuple[str, Fill | None]:
+        d = self.store.get(f"paper_order:{client_id}")
+        if not d:
+            return "none", None
+        d = dict(d); d.pop("side", None)
+        return "filled", Fill(**d)
+
+    # stops simulados: executam quando o bid cruza o gatilho (com gap -> pior preço)
+    def place_stop(self, symbol: str, amount: float, stop_price: float) -> str:
+        oid = f"pstop-{time.time_ns()}"
+        stops = self.store.get("paper_stops", {})
+        stops[oid] = {"symbol": symbol, "amount": self.round_amount(symbol, amount), "stop": stop_price}
+        self.store.set("paper_stops", stops)
+        return oid
+
+    def stop_status(self, symbol: str, order_id: str) -> tuple[str, Fill | None]:
+        stops = self.store.get("paper_stops", {})
+        st = stops.get(order_id)
+        if not st:
+            done = self.store.get(f"paper_stopfill:{order_id}")
+            return ("filled", Fill(**done)) if done else ("gone", None)
+        tk = self.ticker(symbol)
+        if tk.bid > st["stop"]:
+            return "open", None
+        px = min(tk.bid, st["stop"]) * (1 - self.costs.slippage_pct / 100)
+        fill = self._do_sell(symbol, min(st["amount"], self.free_base(symbol)), px)
+        stops.pop(order_id)
+        self.store.set("paper_stops", stops)
+        self.store.set(f"paper_stopfill:{order_id}", fill.__dict__)
+        return "filled", fill
+
+    def cancel_stop(self, symbol: str, order_id: str) -> Fill | None:
+        state, fill = self.stop_status(symbol, order_id)  # pode ter disparado antes do cancelamento
+        if state == "filled":
+            return fill
+        stops = self.store.get("paper_stops", {})
+        stops.pop(order_id, None)
+        self.store.set("paper_stops", stops)
+        return None
+
+
+def build_exchange(name: str, cfg: ExchangeCfg, mode: str, costs: CostsCfg, store: Store,
+                   execution: ExecutionCfg | None = None) -> BaseExchange:
     if mode == "live":
         if os.environ.get("KAELISBOT_CONFIRM_LIVE") != "YES":
             raise RuntimeError("modo live exige KAELISBOT_CONFIRM_LIVE=YES no ambiente (trava de segurança)")
-        return LiveExchange(name, cfg, costs)
+        return LiveExchange(name, cfg, costs, execution)
     return PaperExchange(name, cfg, costs, store)

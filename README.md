@@ -37,7 +37,10 @@ python -m kaelisbot status | halt | resume
 
 ## Limitações — leia antes de usar dinheiro real
 - **Sem garantia de lucro.** Nenhuma estratégia ganha sempre; backtests não preveem o futuro. Comece com valor que você aceite perder.
-- Os stops são **geridos pelo bot** (checagem a cada 10 s), não ordens na exchange: se o servidor/bot cair ou a exchange sair do ar, a posição fica sem stop. Use `Restart=always` e monitore. Stops nativos na exchange são o próximo passo natural.
+- **Stop nativo**: ao comprar, o bot cria um stop-loss na própria exchange (Binance `STOP_LOSS_LIMIT`, OKX condicional) e o move junto com o trailing. Se o bot cair, o stop continua valendo. O stop por software segue ativo como reserva (se o preço furar o nativo em 1%, vende a mercado). Num gap violento, a ordem limite da Binance pode não executar; por isso o reserva existe.
+- **Ordens à prova de queda**: toda ordem leva um `clientOrderId` gravado antes do envio; ao reiniciar (ou após erro de rede), o bot consulta a exchange e recupera o que de fato executou.
+- Enquanto o stop nativo existe, a quantidade fica travada na exchange: **não venda essa moeda manualmente** sem cancelar a ordem de stop.
+- **Os parâmetros de stop nativo e de busca por clientOrderId foram conferidos contra o código do ccxt, mas ainda não contra as exchanges reais.** Rode primeiro no testnet/demo e confirme no app da exchange que a ordem de stop aparece, sobe com o trailing e some após a venda.
 - Só spot, só long. Código **testado com exchanges simuladas**; a integração live com Binance/OKX ainda precisa ser validada por você no testnet/paper e com capital mínimo.
 - Slippage em mercados finos pode ser maior que o estimado.
 

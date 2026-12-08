@@ -4,15 +4,17 @@ Princípio: **primeiro sobreviver, depois lucrar, depois otimizar.** Cada fase s
 
 ## Fase 0 — Blindagem operacional (antes de qualquer dinheiro real relevante)
 Reduz o risco de **falha do bot**, hoje o maior risco do projeto.
-- [ ] **Stops nativos na exchange** (STOP_LOSS_LIMIT na Binance, ordens condicionais/algo na OKX), com cancela-e-recria no trailing. Hoje o stop só existe enquanto o bot está de pé.
-- [ ] **Idempotência de ordens**: `clientOrderId` único gravado *antes* de enviar; na reinicialização, reconciliar ordens abertas/recentes com o estado local (fecha a brecha "caiu entre a ordem e o registro").
-- [ ] **Tratar execução parcial** e ordens rejeitadas/expiradas em todos os caminhos.
+- [x] **Stops nativos na exchange** (STOP_LOSS_LIMIT na Binance, ordem condicional na OKX), com cancela-e-recria no trailing e stop por software como backstop. *Implementado; falta validar no testnet/demo.*
+- [x] **Idempotência de ordens**: `clientOrderId` único gravado *antes* de enviar; na reinicialização, reconciliar ordens abertas/recentes com o estado local (fecha a brecha "caiu entre a ordem e o registro").
+- [x] **Tratar execução parcial** e ordens rejeitadas/expiradas em todos os caminhos.
 - [ ] **Preços por WebSocket** (stop em milissegundos, menos chamadas REST, menos rate limit) com fallback para REST.
-- [ ] **Heartbeat externo** (ex.: healthchecks.io): se o bot parar de dar sinal, você é avisado em minutos.
-- [ ] **Validação de dados**: rejeitar candle faltando, preço fora do padrão, relógio dessincronizado.
+- [x] **Heartbeat externo** (`HEARTBEAT_URL`, ex.: healthchecks.io): se o bot parar de dar sinal, você é avisado em minutos.
+- [x] **Validação de dados**: candles com buracos e preço incoerente barram entradas; relógio sincronizado via `adjustForTimeDifference`.
 - [ ] **Teto de exposição total** entre exchanges e **comando de emergência** (`/halt`, `/flatten` por Telegram, com autenticação do seu chat).
 - [ ] Testes de integração no **testnet** (Binance Spot Testnet, OKX demo) rodando em CI.
 - **Aceite:** 30 dias no testnet/paper sem divergência de estado, e um "teste de caos" (matar o processo no meio de uma ordem) recupera sozinho.
+
+**Pendente da Fase 0:** WebSocket, teto de exposição total entre exchanges, comandos `/halt` `/flatten` por Telegram, testes de integração no testnet em CI, teste de caos documentado.
 
 ## Fase 1 — Validação rigorosa (saber se a estratégia presta)
 Reduz o risco de **operar algo que não tem vantagem**.

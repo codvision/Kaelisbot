@@ -8,6 +8,13 @@ costs:                 # usado em simulação, dimensionamento e backtest
   fee_pct: 0.10        # taxa por ordem (taker). Ajuste ao seu nível de VIP/BNB
   slippage_pct: 0.05
 
+execution:
+  native_stops: true          # stop-loss também como ordem NA exchange (protege se o bot cair)
+  stop_limit_buffer_pct: 0.8  # Binance STOP_LOSS_LIMIT: limite = gatilho - 0.8%
+  stop_min_step_pct: 0.15     # trailing: só reajusta a ordem se o stop subiu ≥ 0.15%
+  stop_update_seconds: 30
+  backstop_gap_pct: 1.0       # se o preço furar o stop nativo em 1%, o bot vende a mercado
+
 exchanges:
   binance:
     enabled: true
