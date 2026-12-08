@@ -18,6 +18,7 @@ class Position:
     highest: float
     atr: float
     opened_at: float
+    strategy: str = "trend"
     stop_order_id: str = ""       # id do stop nativo na exchange
     stop_order_price: float = 0.0
     stop_order_ts: float = 0.0
@@ -38,6 +39,9 @@ class Store:
             CREATE TABLE IF NOT EXISTS equity(ts REAL, equity REAL);
             """
         )
+        cols = [r[1] for r in self.db.execute("PRAGMA table_info(trades)")]
+        if "strategy" not in cols:  # migração de bancos antigos
+            self.db.execute("ALTER TABLE trades ADD COLUMN strategy TEXT DEFAULT 'trend'")
 
     # kv
     def get(self, k: str, default=None):
@@ -71,20 +75,23 @@ class Store:
             self.db.execute("DELETE FROM positions WHERE symbol=?", (symbol,))
 
     # trades / equity
-    def add_trade(self, ts, symbol, side, amount, price, fee, pnl, reason) -> None:
+    def add_trade(self, ts, symbol, side, amount, price, fee, pnl, reason, strategy: str = "trend") -> None:
         with self.lock:
             self.db.execute(
-                "INSERT INTO trades(ts,symbol,side,amount,price,fee,pnl,reason) VALUES(?,?,?,?,?,?,?,?)",
-                (ts, symbol, side, amount, price, fee, pnl, reason),
+                "INSERT INTO trades(ts,symbol,side,amount,price,fee,pnl,reason,strategy) VALUES(?,?,?,?,?,?,?,?,?)",
+                (ts, symbol, side, amount, price, fee, pnl, reason, strategy),
             )
 
     def realized_pnl(self) -> float:
         with self.lock:
             return float(self.db.execute("SELECT COALESCE(SUM(pnl),0) FROM trades WHERE side='sell'").fetchone()[0])
 
-    def recent_pnls(self, n: int = 200) -> list[float]:
+    def recent_pnls(self, n: int = 200, strategy: str | None = None) -> list[float]:
+        q, a = "SELECT pnl FROM trades WHERE side='sell'", []
+        if strategy:
+            q, a = q + " AND strategy=?", [strategy]
         with self.lock:
-            rows = self.db.execute("SELECT pnl FROM trades WHERE side='sell' ORDER BY id DESC LIMIT ?", (n,)).fetchall()
+            rows = self.db.execute(q + " ORDER BY id DESC LIMIT ?", (*a, n)).fetchall()
         return [float(r[0]) for r in reversed(rows)]
 
     def last_loss_ts(self, symbol: str) -> float:

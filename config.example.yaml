@@ -48,6 +48,18 @@ strategy:              # seguimento de tendência (long-only, spot)
   atr_period: 14
   atr_stop_mult: 2.5   # stop = preço - 2.5*ATR, sobe junto com o preço (trailing)
 
+enabled_strategies: [trend]   # + meanrev só depois de passar no `validate --strategy meanrev` e no paper
+
+meanrev:                      # reversão à média para mercado lateral (long-only)
+  bb_period: 20
+  bb_std: 2.0
+  rsi_max: 35
+  adx_max: 20                 # só opera sem tendência (ADX de 6 candles atrás)
+  adx_lag: 6
+  atr_stop_mult: 1.5
+  max_hold_bars: 24
+  trend_floor_pct: 8
+
 risk:
   risk_per_trade_pct: 1.0     # % do capital arriscado por operação (até o stop)
   max_position_pct: 25        # máx. % do capital em uma posição
@@ -74,3 +86,6 @@ risk:
   corr_threshold: 0.8         # pares correlacionados somam risco no mesmo cluster
   cluster_risk_cap_pct: 2.0   # risco aberto máx. de um cluster (% do capital)
   max_api_latency_s: 5.0
+  weight_window: 20           # peso por estratégia = desempenho dos últimos 20 trades
+  weight_floor: 0.5           # expectativa recente <= 0 -> metade do risco
+  new_strategy_weight: 0.5    # estratégia sem histórico começa com metade do risco

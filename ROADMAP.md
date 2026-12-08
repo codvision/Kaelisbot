@@ -43,11 +43,13 @@ Reduz o risco de **operar algo que não tem vantagem**.
 *Todos os ajustes adaptativos só reduzem risco e são aplicados igualmente no backtest (paridade), então `validate` já os reflete.*
 
 ## Fase 4 — Mais estratégias, escolhidas por regime
-- [ ] **Reversão à média** para mercado lateral (onde a tendência perde).
-- [ ] **Seletor de regime** (tendência / lateral / alta volatilidade) que liga a estratégia certa ou fica fora.
-- [ ] Alocação entre estratégias por desempenho recente, com piso e teto (evita "perseguir o que funcionou ontem").
+- [x] **Reversão à média** (`meanrev`: queda abaixo da banda de Bollinger + RSI baixo, só se o ADX de 6 candles atrás indicava mercado sem tendência; sai na média, por tempo ou stop fixo). **Desligada por padrão** (`enabled_strategies: [trend]`).
+- [x] **Seletor de regime** (tendência / lateral / alta volatilidade) que liga a estratégia certa ou fica fora.
+- [x] Alocação entre estratégias por desempenho recente, com piso e teto (evita "perseguir o que funcionou ontem").
 - [ ] Só depois: short/futuros (alavancagem multiplica erro; exige nova camada de risco: liquidação, funding, margem).
-- **Aceite:** cada estratégia passa sozinha na Fase 1 antes de entrar no conjunto.
+- *Short/futuros: **não implementado de propósito** — alavancagem e liquidação exigem uma camada de risco própria; só depois de meses de operação estável no spot.*
+- *Seleção de regime = condições disjuntas (breakout vs. queda esticada, testado); alocação só reduz risco (peso 1,0 se os últimos 20 trades somam lucro, senão 0,5; estratégia nova começa em 0,5).*
+- **Aceite:** cada estratégia passa sozinha na Fase 1 antes de entrar no conjunto: `python -m kaelisbot validate --strategy meanrev`.
 
 ## Fase 5 — Inteligência (ML) com disciplina
 ML é a parte mais sujeita a autoengano. Regras: ele **filtra e dimensiona, não tem poder de ultrapassar os limites de risco**; entra primeiro em **modo sombra** (registra o que decidiria, sem operar).

@@ -19,7 +19,7 @@ from .control import TelegramControl
 from .notify import Notifier
 from .risk import RiskManager, utc_day
 from .store import Position, Store
-from .strategy import EntrySignal, TrendStrategy
+from .strategy import EntrySignal, build_strategies
 
 log = logging.getLogger("kaelisbot.engine")
 
@@ -29,7 +29,8 @@ class Engine:
         self.name, self.cfg, self.ex, self.store = name, cfg, ex, store
         self.xcfg = cfg.exchanges[name]
         self.notify = notifier or Notifier()
-        self.strategy = TrendStrategy(cfg.strategy)
+        self.strategies = build_strategies(cfg)
+        self.strategy = self.strategies.get("trend") or next(iter(self.strategies.values()))  # compat
         self.risk = RiskManager(cfg.risk, cfg.costs)
         self.tf = cfg.strategy.timeframe
         self.halt_file = cfg.data_path / f"HALT.{name}"
@@ -143,6 +144,9 @@ class Engine:
             self.store.add_equity(now, equity)
             self._last_snapshot = now
 
+    def _strat(self, pos: Position):
+        return self.strategies.get(pos.strategy) or self.strategy
+
     def _drain_commands(self) -> None:
         while True:
             try:
@@ -178,7 +182,7 @@ class Engine:
                 continue
             prices[sym] = tk.last
             pos.highest = max(pos.highest, tk.last)
-            pos.stop = self.strategy.trail(pos.stop, pos.highest, pos.atr)
+            pos.stop = self._strat(pos).trail(pos.stop, pos.highest, pos.atr)
             self.store.save_position(pos)
             try:
                 if e.native_stops and self._sync_native_stop(sym, pos, now):
@@ -236,7 +240,8 @@ class Engine:
         if (self.store.get(f"last_candle:{sym}") or 0) >= expected_ms:
             return
         df = self.ex.closed_candles(sym, self.tf, limit=300)
-        if df.empty or len(df) < self.strategy.warmup:
+        warm = max(getattr(st, "warmup", 0) for st in self.strategies.values()) if self.strategies else 0
+        if df.empty or len(df) < max(warm, self.strategy.warmup):
             log.warning("%s %s: histórico insuficiente (%d)", self.name, sym, len(df))
             return
         last_ts = int(df["ts"].iloc[-1])
@@ -245,21 +250,25 @@ class Engine:
         self.store.set(f"last_candle:{sym}", last_ts)
 
         self._rets[sym] = ad.log_returns(df["close"].to_numpy())
-        row = self.strategy.prepare(df).iloc[-1]
         pos = self.store.positions().get(sym)
-        if allow_entries and not pos and not self._data_ok(df, sym):
-            return
         if pos:
+            st = self._strat(pos)
+            row = st.prepare(df).iloc[-1]
             pos.atr = float(row["atr"])
             pos.highest = max(pos.highest, float(row["high"]))
-            pos.stop = self.strategy.trail(pos.stop, pos.highest, pos.atr)
+            pos.stop = st.trail(pos.stop, pos.highest, pos.atr)
             self.store.save_position(pos)
-            if self.strategy.trend_lost(row):
-                self._close(sym, "trend_lost")
-        elif allow_entries:
-            sig = self.strategy.entry(row)
-            if sig:
-                self._enter(sym, float(row["close"]), sig, now, df)
+            held = int((last_ts / 1000 + tf_seconds(self.tf) - pos.opened_at) // tf_seconds(self.tf))
+            why = st.exit_reason(row, held)
+            if why:
+                self._close(sym, why)
+        elif allow_entries and self._data_ok(df, sym):
+            for st in self.strategies.values():   # regimes disjuntos: normalmente só uma dispara
+                row = st.prepare(df).iloc[-1]
+                sig = st.entry(row)
+                if sig:
+                    self._enter(sym, float(row["close"]), sig, now, df)
+                    break
 
     def _data_ok(self, df, sym: str) -> bool:
         """Barra entradas com dados suspeitos: buracos nos candles ou preço ao vivo muito longe do último fechamento."""
@@ -330,9 +339,10 @@ class Engine:
         if tk.quote_volume and tk.quote_volume < e.min_24h_volume_quote:
             log.info("%s %s: liquidez baixa (%.0f/24h); ignorando", self.name, sym, tk.quote_volume)
             return
-        stop = tk.ask - self.cfg.strategy.atr_stop_mult * sig.atr
+        stop = tk.ask - self.strategies[sig.strategy].stop_mult * sig.atr
         equity = self.equity({s: self.ex.ticker(s).last for s in positions})
         mult, block = self._risk_context(sym, df) if df is not None else (1.0, "")
+        mult *= ad.strategy_weight(sig.strategy, self.store.recent_pnls(50, sig.strategy), self.cfg.risk)
         if block:
             log.info("%s %s: entrada bloqueada — %s", self.name, sym, block)
             return
@@ -351,7 +361,7 @@ class Engine:
         cids = [cid]
         # grava a INTENÇÃO antes de enviar: se o processo cair, a reinicialização consulta a exchange pelos cids
         self.store.set(f"intent:{sym}", {"side": "buy", "cid": cid, "cids": cids, "ts": now, "stop": stop,
-                                         "atr": sig.atr, "reason": sig.reason})
+                                         "atr": sig.atr, "reason": sig.reason, "strategy": sig.strategy})
         try:
             fill = self._execute_entry(sym, amount, tk, signal_close, cids, sym_intent=f"intent:{sym}")
         except Exception as ex_:  # noqa: BLE001
@@ -364,7 +374,7 @@ class Engine:
             self.store.delete(f"intent:{sym}")
             log.info("%s %s: entrada não executada", self.name, sym)
             return
-        self._open_position(sym, fill, stop, sig.atr, sig.reason, now, ref=tk.ask)
+        self._open_position(sym, fill, stop, sig.atr, sig.reason, now, ref=tk.ask, strategy=sig.strategy)
         self.store.delete(f"intent:{sym}")
 
     def _execute_entry(self, sym: str, amount: float, tk, signal_close: float, cids: list[str], sym_intent: str) -> Fill | None:
@@ -405,13 +415,13 @@ class Engine:
                 self._slip_alert = time.time()
                 self.notify.send(f"⚠️ {self.name}: slippage médio de {kind} {sum(vals)/len(vals):.1f} bps (> {limit:.0f} bps assumidos). Revise custos/liquidez.")
 
-    def _open_position(self, sym: str, fill: Fill, stop: float, atr: float, reason: str, now: float, ref: float = 0.0) -> None:
+    def _open_position(self, sym: str, fill: Fill, stop: float, atr: float, reason: str, now: float, ref: float = 0.0, strategy: str = "trend") -> None:
         self._track_slip("buy", ref, fill.price)
         if fill.price - stop <= 0:
             stop = fill.price * (1 - self.cfg.risk.min_stop_pct / 100)
-        pos = Position(sym, fill.amount, fill.price, fill.quote, stop, fill.price, atr, now)
+        pos = Position(sym, fill.amount, fill.price, fill.quote, stop, fill.price, atr, now, strategy)
         self.store.save_position(pos)  # persiste ANTES de qualquer outra coisa
-        self.store.add_trade(now, sym, "buy", fill.amount, fill.price, fill.fee_quote, 0.0, reason)
+        self.store.add_trade(now, sym, "buy", fill.amount, fill.price, fill.fee_quote, 0.0, reason, strategy)
         self.notify.send(f"🟢 COMPRA {self.name} {sym} qtd={fill.amount:.6g} @ {fill.price:.6g} stop={stop:.6g} ({reason})")
         if self.cfg.execution.native_stops:
             try:
@@ -440,7 +450,7 @@ class Engine:
             state = "filled" if fill else "none"
             if state == "filled" and fill and it["side"] == "buy" and not self.store.positions().get(sym):
                 log.warning("%s %s: compra recuperada pelo clientOrderId", self.name, sym)
-                self._open_position(sym, fill, it["stop"], it["atr"], it["reason"] + " (recuperada)", it["ts"])
+                self._open_position(sym, fill, it["stop"], it["atr"], it["reason"] + " (recuperada)", it["ts"], strategy=it.get("strategy", "trend"))
             elif state == "filled" and fill and it["side"] == "sell" and (pos := self.store.positions().get(sym)):
                 log.warning("%s %s: venda recuperada pelo clientOrderId", self.name, sym)
                 self._record_exit(sym, pos, fill, it["reason"])
@@ -454,7 +464,7 @@ class Engine:
         tk = self.ex.ticker(sym)
         if pos.amount < self.ex.min_amount(sym) or pos.amount * tk.bid < self.ex.min_cost(sym):
             pnl = pos.amount * tk.bid - pos.entry_cost
-            self.store.add_trade(now, sym, "sell", pos.amount, tk.bid, 0.0, pnl, "dust_writeoff")
+            self.store.add_trade(now, sym, "sell", pos.amount, tk.bid, 0.0, pnl, "dust_writeoff", pos.strategy)
             self.store.delete_position(sym)
             self.notify.send(f"⚠️ {sym}: posição abaixo do mínimo da exchange; baixada contabilmente")
             return
@@ -488,7 +498,7 @@ class Engine:
         """Contabiliza uma saída (inclusive parcial) e atualiza/remove a posição."""
         ratio = min(1.0, fill.amount / pos.amount) if pos.amount else 1.0
         pnl = (fill.quote - fill.fee_quote) - pos.entry_cost * ratio
-        self.store.add_trade(time.time(), sym, "sell", fill.amount, fill.price, fill.fee_quote, pnl, reason)
+        self.store.add_trade(time.time(), sym, "sell", fill.amount, fill.price, fill.fee_quote, pnl, reason, pos.strategy)
         remaining = pos.amount - fill.amount
         if ratio < 0.999 and remaining * fill.price >= self.ex.min_cost(sym):
             pos.amount, pos.entry_cost = remaining, pos.entry_cost * (1 - ratio)

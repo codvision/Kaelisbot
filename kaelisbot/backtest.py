@@ -10,9 +10,9 @@ import numpy as np
 import pandas as pd
 
 from . import adaptive as ad
-from .config import Config, StrategyCfg
+from .config import Config, MeanRevCfg, StrategyCfg
 from .risk import RiskManager
-from .strategy import TrendStrategy
+from .strategy import MeanReversionStrategy, TrendStrategy
 
 MS_DAY = 86_400_000
 
@@ -44,19 +44,39 @@ class Prepared:
     vol: np.ndarray = None
     vol_s: np.ndarray = None
     lr: np.ndarray = None
+    sigs: dict = field(default_factory=dict)    # estratégia -> máscara de entrada
+    exits: dict = field(default_factory=dict)   # estratégia -> máscara de saída por regra
+    atrs: dict = field(default_factory=dict)    # estratégia -> ATR próprio
 
 
-def prepare_symbol(df: pd.DataFrame, scfg: StrategyCfg, tf_seconds: int = 3600) -> Prepared:
+def prepare_symbol(df: pd.DataFrame, scfg: StrategyCfg, tf_seconds: int = 3600, mr: MeanRevCfg | None = None) -> Prepared:
     st = TrendStrategy(scfg)
     d = st.prepare(df).reset_index(drop=True)
     ts = d["ts"].to_numpy(dtype="int64")
     bpy = ad.bars_per_year(tf_seconds)
-    return Prepared(ts, d["open"].to_numpy(float), d["high"].to_numpy(float), d["low"].to_numpy(float),
-                    d["close"].to_numpy(float), d["atr"].to_numpy(float), d["ema_slow"].to_numpy(float),
-                    st.entry_mask(d).to_numpy(bool), {int(t): i for i, t in enumerate(ts)},
-                    d["ema_trend"].to_numpy(float), ad.vol_series(d["close"], ad.VOL_WIN, bpy).to_numpy(float),
-                    ad.vol_series(d["close"], ad.VOL_SHORT, bpy).to_numpy(float),
-                    np.log(d["close"]).diff().fillna(0.0).to_numpy(float))
+    pr = Prepared(ts, d["open"].to_numpy(float), d["high"].to_numpy(float), d["low"].to_numpy(float),
+                  d["close"].to_numpy(float), d["atr"].to_numpy(float), d["ema_slow"].to_numpy(float),
+                  st.entry_mask(d).to_numpy(bool), {int(t): i for i, t in enumerate(ts)},
+                  d["ema_trend"].to_numpy(float), ad.vol_series(d["close"], ad.VOL_WIN, bpy).to_numpy(float),
+                  ad.vol_series(d["close"], ad.VOL_SHORT, bpy).to_numpy(float),
+                  np.log(d["close"]).diff().fillna(0.0).to_numpy(float),
+                  sigs={"trend": st.entry_mask(d).to_numpy(bool)}, exits={"trend": st.exit_mask(d).to_numpy(bool)},
+                  atrs={"trend": d["atr"].to_numpy(float)})
+    return _with_mr(pr, df, mr) if mr is not None else pr
+
+
+def prepare_all(dfs: dict, cfg: Config, scfg: StrategyCfg | None = None) -> dict:
+    mr = cfg.meanrev if "meanrev" in cfg.enabled_strategies else None
+    return {sym: prepare_symbol(df, scfg or cfg.strategy, mr=mr) for sym, df in dfs.items()}
+
+
+def _with_mr(pr: "Prepared", df: pd.DataFrame, mr: MeanRevCfg) -> "Prepared":
+    ms = MeanReversionStrategy(mr)
+    d = ms.prepare(df).reset_index(drop=True)
+    pr.sigs["meanrev"] = ms.entry_mask(d).to_numpy(bool)
+    pr.exits["meanrev"] = ms.exit_mask(d).fillna(False).to_numpy(bool)
+    pr.atrs["meanrev"] = d["atr"].to_numpy(float)
+    return pr
 
 
 def metrics(res: BtResult, initial: float, bars_per_year: float = 24 * 365) -> dict:
@@ -90,7 +110,10 @@ def metrics(res: BtResult, initial: float, bars_per_year: float = 24 * 365) -> d
 def run_portfolio(prep: dict[str, Prepared], cfg: Config, initial: float = 1000.0,
                   start_ts: int | None = None, end_ts: int | None = None) -> BtResult:
     rm = RiskManager(cfg.risk, cfg.costs)
-    r, mult_atr = cfg.risk, cfg.strategy.atr_stop_mult
+    r = cfg.risk
+    enabled = [n for n in cfg.enabled_strategies if all(n in p.sigs for p in prep.values())]
+    stop_mult = {"trend": cfg.strategy.atr_stop_mult, "meanrev": cfg.meanrev.atr_stop_mult}
+    max_hold = {"trend": 0, "meanrev": cfg.meanrev.max_hold_bars}
     fee, slip = cfg.costs.fee_pct / 100, cfg.costs.slippage_pct / 100
     timeline = np.unique(np.concatenate([p.ts for p in prep.values()]))
     if start_ts is not None:
@@ -100,7 +123,7 @@ def run_portfolio(prep: dict[str, Prepared], cfg: Config, initial: float = 1000.
 
     cash, peak, halted = initial, initial, False
     pos: dict[str, dict] = {}
-    pending: dict[str, float] = {}      # sym -> atr do sinal (executa no próximo candle)
+    pending: dict[str, tuple] = {}      # sym -> (estratégia, atr do sinal) — executa no próximo candle
     last_close: dict[str, float] = {}
     last_loss: dict[str, int] = {}
     day, day_equity = None, initial
@@ -122,7 +145,7 @@ def run_portfolio(prep: dict[str, Prepared], cfg: Config, initial: float = 1000.
         if pnl < 0:
             last_loss[sym] = t
         res.trades.append({"sym": sym, "ts_in": p["t"], "ts_out": t, "i_in": p["i"], "i_out": i, "pnl": pnl,
-                           "ret_pct": (proceeds / p["cost"] - 1) * 100, "eq_ret": pnl / p["eq"], "reason": reason})
+                           "ret_pct": (proceeds / p["cost"] - 1) * 100, "eq_ret": pnl / p["eq"], "reason": reason, "strat": p["strat"]})
 
     for t in timeline:
         t = int(t)
@@ -130,7 +153,7 @@ def run_portfolio(prep: dict[str, Prepared], cfg: Config, initial: float = 1000.
         if d != day:
             day, day_equity = d, equity()
         # 1) entradas pendentes na abertura
-        for sym, atr in list(pending.items()):
+        for sym, (strat, atr) in list(pending.items()):
             pr = prep[sym]
             i = pr.index.get(t)
             if i is None:
@@ -146,8 +169,9 @@ def run_portfolio(prep: dict[str, Prepared], cfg: Config, initial: float = 1000.
             if ad.vol_spike(ref["vol_s"], ref["vol"], r):
                 continue
             pnls = [x["pnl"] for x in res.trades]
+            own = [x["pnl"] for x in res.trades if x["strat"] == strat][-50:]
             rmult = (ad.vol_mult(ref["vol"], r) * ad.regime_mult(ref["close"], ref["ema"], r)
-                    * ad.streak_mult(pnls, r) * ad.kelly_mult(pnls, r))
+                     * ad.streak_mult(pnls, r) * ad.kelly_mult(pnls, r) * ad.strategy_weight(strat, own, r))
             me = prep[sym].lr[max(0, last_idx[sym] - ad.CORR_WIN + 1): last_idx[sym] + 1]
             cluster = 0.0
             for s2, p2 in pos.items():
@@ -155,14 +179,14 @@ def run_portfolio(prep: dict[str, Prepared], cfg: Config, initial: float = 1000.
                 if ad.corr(me, other) >= r.corr_threshold:
                     cluster += max(0.0, (p2["entry"] - p2["stop"]) * p2["amount"]) / eq_now * 100
             px = pr.o[i] * (1 + slip)
-            stop = px - mult_atr * atr
+            stop = px - stop_mult[strat] * atr
             invested = sum(p["cost"] for p in pos.values())
             amt, _ = rm.position_size(eq_now, cash, px, stop, invested, risk_mult=rmult, cluster_risk_pct=cluster)
             if amt > 0:
                 cost = amt * px
                 cash -= cost
                 pos[sym] = {"amount": amt * (1 - fee), "cost": cost, "entry": px, "stop": stop, "high": px,
-                            "atr": atr, "t": t, "i": i, "eq": eq_now}
+                            "atr": atr, "t": t, "i": i, "eq": eq_now, "strat": strat}
         # 2) gestão das posições + 3) novos sinais
         for sym, pr in prep.items():
             i = pr.index.get(t)
@@ -174,12 +198,19 @@ def run_portfolio(prep: dict[str, Prepared], cfg: Config, initial: float = 1000.
                     close(sym, min(pr.o[i], p["stop"]) * (1 - slip), t, i, "stop")
                 else:
                     p["high"] = max(p["high"], pr.h[i])
-                    a = pr.atr[i] if not np.isnan(pr.atr[i]) else p["atr"]
-                    p["stop"] = max(p["stop"], p["high"] - mult_atr * a)
-                    if pr.c[i] < pr.ema_slow[i]:
-                        close(sym, pr.c[i] * (1 - slip), t, i, "trend_lost")
-            elif pr.sig[i] and not halted:
-                pending[sym] = float(pr.atr[i])
+                    st_ = p["strat"]
+                    if st_ == "trend":   # só a tendência usa stop móvel; reversão usa stop fixo
+                        a = pr.atrs[st_][i] if not np.isnan(pr.atrs[st_][i]) else p["atr"]
+                        p["stop"] = max(p["stop"], p["high"] - stop_mult[st_] * a)
+                    if pr.exits[st_][i]:
+                        close(sym, pr.c[i] * (1 - slip), t, i, "trend_lost" if st_ == "trend" else "target")
+                    elif max_hold[st_] and i - p["i"] >= max_hold[st_]:
+                        close(sym, pr.c[i] * (1 - slip), t, i, "time")
+            elif not halted:
+                for name in enabled:
+                    if pr.sigs[name][i]:
+                        pending[sym] = (name, float(pr.atrs[name][i]))
+                        break
             last_close[sym] = pr.c[i]
             last_idx[sym] = i
             if sym == ref_sym:
@@ -202,7 +233,7 @@ def run_portfolio(prep: dict[str, Prepared], cfg: Config, initial: float = 1000.
 
 def run_backtest(df: pd.DataFrame, cfg: Config, initial: float = 1000.0) -> BtResult:
     """Um par só (atalho)."""
-    return run_portfolio({"X": prepare_symbol(df, cfg.strategy)}, cfg, initial)
+    return run_portfolio({"X": prepare_symbol(df, cfg.strategy, mr=cfg.meanrev)}, cfg, initial)
 
 
 # ---------------- Monte Carlo ----------------
@@ -245,7 +276,7 @@ def walk_forward(dfs: dict[str, pd.DataFrame], cfg: Config, grid: dict | None = 
         key = tuple(sorted(params.items()))
         if key not in cache:
             sc = dataclasses.replace(cfg.strategy, **params)
-            cache[key] = {s: prepare_symbol(df, sc) for s, df in dfs.items()}
+            cache[key] = prepare_all(dfs, cfg, sc)
         return cache[key]
 
     all_ts = np.unique(np.concatenate([df["ts"].to_numpy("int64") for df in dfs.values()]))
@@ -289,9 +320,13 @@ def walk_forward(dfs: dict[str, pd.DataFrame], cfg: Config, grid: dict | None = 
 
 
 # ---------------- Critérios de promoção ----------------
-def validate(dfs: dict[str, pd.DataFrame], cfg: Config, initial: float = 1000.0, walk: bool = True) -> dict:
-    """Roda os critérios do ROADMAP (Fase 1) e devolve PASS/FAIL por critério."""
-    prep = {s: prepare_symbol(df, cfg.strategy) for s, df in dfs.items()}
+def validate(dfs: dict[str, pd.DataFrame], cfg: Config, initial: float = 1000.0, walk: bool = True,
+             strategy: str | None = None) -> dict:
+    """Roda os critérios do ROADMAP (Fase 1) e devolve PASS/FAIL por critério. `strategy` valida UMA estratégia sozinha
+    (Fase 4: cada estratégia precisa passar sozinha antes de entrar no conjunto)."""
+    if strategy:
+        cfg = dataclasses.replace(cfg, enabled_strategies=[strategy])
+    prep = prepare_all(dfs, cfg)
     base = run_portfolio(prep, cfg, initial)
     sm = base.summary(initial)
     harsh_cfg = dataclasses.replace(cfg, costs=dataclasses.replace(cfg.costs, fee_pct=cfg.costs.fee_pct * 2,

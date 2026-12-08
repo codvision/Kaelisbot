@@ -84,3 +84,10 @@ def corr(a: np.ndarray, b: np.ndarray) -> float:
     if x.std() == 0 or y.std() == 0:
         return 0.0
     return float(np.corrcoef(x, y)[0, 1])
+
+
+def strategy_weight(name: str, pnls: list[float], r: RiskCfg) -> float:
+    """Alocação por desempenho recente (piso e teto): peso em [floor, 1]. Nunca > 1."""
+    if len(pnls) < r.weight_min_trades:
+        return 1.0 if name == "trend" else r.new_strategy_weight   # a base já validada vs. a recém-chegada
+    return 1.0 if sum(pnls[-r.weight_window:]) > 0 else r.weight_floor

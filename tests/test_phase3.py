@@ -51,28 +51,22 @@ def test_position_size_scaled_and_cluster_capped(cfg):
     assert rm.position_size(1000, 1000, 100.0, 95.0, cluster_risk_pct=2.0)[0] == 0
 
 
-def test_engine_reduces_size_in_bear_regime_and_blocks_on_spike(cfg):
+def test_engine_reduces_size_in_bear_regime_and_blocks_on_spike(cfg, monkeypatch, tmp_path):
+    import kaelisbot.engine as E
     df = force_entry_df()
     eng, store, client = build(cfg, df)
-    eng.cfg.risk.bear_risk_mult = 0.5
-    # histórico "de baixa" para a referência: preço atual abaixo da EMA200
-    import kaelisbot.engine as E
-    orig = E.ad.regime_mult
-    E.ad.regime_mult = lambda c, e, r: 0.5
-    try:
-        pos = enter(eng, store, client, df)
-    finally:
-        E.ad.regime_mult = orig
+    monkeypatch.setattr(E.ad, "regime_mult", lambda c, e, r: 0.5)      # referência "de baixa"
+    pos = enter(eng, store, client, df)
     risk_pct = (pos.entry_price - pos.stop) * pos.amount / 1000 * 100
-    assert risk_pct < 0.75 or pos.entry_cost <= 250        # metade do 1% (ou limitado pelo teto de posição)
+    assert risk_pct < 0.75 or pos.entry_cost <= 250                  # metade do 1% (ou limitado pelo teto de posição)
+    monkeypatch.undo()
     # spike de volatilidade bloqueia
-    eng2, store2, client2 = build(cfg.__class__(**{**cfg.__dict__, "data_dir": str(cfg.data_path / "x")}), df)
-    E.ad.vol_spike = lambda a, b, r: True
-    try:
-        with pytest.raises(AssertionError):
-            enter(eng2, store2, client2, df)
-    finally:
-        E.ad.vol_spike = ad.vol_spike
+    cfg2 = config_from_dict({"data_dir": str(tmp_path / "x"), "strategy": {"adx_min": 15},
+                             "exchanges": {"binance": {"capital": 1000, "symbols": ["BTC/USDT"]}}})
+    eng2, store2, client2 = build(cfg2, df)
+    monkeypatch.setattr(E.ad, "vol_spike", lambda a, b, r: True)
+    with pytest.raises(AssertionError):
+        enter(eng2, store2, client2, df)
 
 
 def test_backtest_adaptive_does_not_increase_risk():

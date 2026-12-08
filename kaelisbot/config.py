@@ -38,6 +38,23 @@ class StrategyCfg:
 
 
 @dataclass
+class MeanRevCfg:
+    """Reversão à média (long-only) para mercado LATERAL: compra queda esticada, sai na média."""
+    bb_period: int = 20
+    bb_std: float = 2.0
+    rsi_period: int = 14
+    rsi_max: float = 35.0
+    adx_period: int = 14
+    adx_max: float = 20.0        # só em mercado sem tendência
+    adx_lag: int = 6             # ADX medido N candles ANTES (a própria queda eleva o ADX atual)
+    atr_period: int = 14
+    atr_stop_mult: float = 1.5   # stop fixo (sem trailing)
+    max_hold_bars: int = 24      # saída por tempo
+    trend_floor_pct: float = 8.0 # não compra se o preço está >8% abaixo da EMA longa (faca caindo)
+    ema_trend: int = 200
+
+
+@dataclass
 class RiskCfg:
     risk_per_trade_pct: float = 1.0
     max_position_pct: float = 25.0
@@ -64,6 +81,11 @@ class RiskCfg:
     corr_threshold: float = 0.8          # pares com correlação >= isto formam um "cluster"
     cluster_risk_cap_pct: float = 2.0    # risco aberto máximo do cluster (% do capital)
     max_api_latency_s: float = 5.0       # API lenta demais: não abre posição
+    # --- alocação entre estratégias por desempenho recente (piso e teto) ---
+    weight_window: int = 20              # últimos N trades da estratégia
+    weight_min_trades: int = 10
+    weight_floor: float = 0.5            # estratégia com expectativa recente <= 0 opera com metade do risco
+    new_strategy_weight: float = 0.5     # estratégia nova (sem histórico) começa com metade do risco
 
 
 @dataclass
@@ -98,6 +120,8 @@ class Config:
     costs: CostsCfg = field(default_factory=CostsCfg)
     strategy: StrategyCfg = field(default_factory=StrategyCfg)
     risk: RiskCfg = field(default_factory=RiskCfg)
+    meanrev: MeanRevCfg = field(default_factory=MeanRevCfg)
+    enabled_strategies: list[str] = field(default_factory=lambda: ["trend"])
     execution: ExecutionCfg = field(default_factory=ExecutionCfg)
     exchanges: dict[str, ExchangeCfg] = field(default_factory=dict)
 
@@ -126,6 +150,10 @@ def validate(cfg: Config) -> Config:
 
     need(cfg.mode in ("paper", "live"), "mode deve ser 'paper' ou 'live'")
     need(cfg.loop_seconds >= 1, "loop_seconds >= 1")
+    need(cfg.enabled_strategies and set(cfg.enabled_strategies) <= {"trend", "meanrev"}, "enabled_strategies: use trend e/ou meanrev")
+    m = cfg.meanrev
+    need(m.atr_stop_mult > 0 and m.max_hold_bars >= 1, "meanrev inválido")
+    need(0 < cfg.risk.weight_floor <= 1 and 0 < cfg.risk.new_strategy_weight <= 1, "pesos de estratégia em (0, 1]")
     r, s, c = cfg.risk, cfg.strategy, cfg.costs
     need(0 < r.risk_per_trade_pct <= 5, "risk_per_trade_pct deve estar em (0, 5]")
     need(0 < r.max_position_pct <= 100, "max_position_pct deve estar em (0, 100]")
@@ -168,6 +196,7 @@ def config_from_dict(raw: dict[str, Any]) -> Config:
         "costs": _build(CostsCfg, raw.pop("costs", None), "costs"),
         "strategy": _build(StrategyCfg, raw.pop("strategy", None), "strategy"),
         "risk": _build(RiskCfg, raw.pop("risk", None), "risk"),
+        "meanrev": _build(MeanRevCfg, raw.pop("meanrev", None), "meanrev"),
         "execution": _build(ExecutionCfg, raw.pop("execution", None), "execution"),
     }
     exchanges = {

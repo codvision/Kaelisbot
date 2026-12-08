@@ -125,9 +125,14 @@ def _print_dict(d: dict, indent: int = 2) -> None:
 
 
 def cmd_portfolio(cfg, a) -> int:
-    from .backtest import monte_carlo, prepare_symbol, run_portfolio
+    from .backtest import monte_carlo, prepare_all, run_portfolio
     dfs = _load_dfs(cfg, a)
-    res = run_portfolio({s: prepare_symbol(d, cfg.strategy) for s, d in dfs.items()}, cfg, a.capital)
+    res = run_portfolio(prepare_all(dfs, cfg), cfg, a.capital)
+    by: dict = {}
+    for t in res.trades:
+        by.setdefault(t["strat"], []).append(t["pnl"])
+    for k, v in by.items():
+        print(f"  estratégia {k}: {len(v)} trades, pnl {sum(v):+.2f}")
     print("\n== Portfólio =="); _print_dict(res.summary(a.capital))
     print("\n== Monte Carlo (reamostragem dos trades) =="); _print_dict(monte_carlo(res.trades, max_dd_limit=cfg.risk.max_drawdown_pct))
     return 0
@@ -146,7 +151,7 @@ def cmd_walkforward(cfg, a) -> int:
 def cmd_validate(cfg, a) -> int:
     """Critérios de promoção para o live (Fase 1 do ROADMAP)."""
     from .backtest import validate
-    v = validate(_load_dfs(cfg, a), cfg, a.capital, walk=not a.fast)
+    v = validate(_load_dfs(cfg, a), cfg, a.capital, walk=not a.fast, strategy=a.strategy)
     print("\n== Resumo =="); _print_dict(v["summary"])
     print("\n== Custos 2x =="); _print_dict(v["custos_2x"])
     print("\n== Monte Carlo =="); _print_dict(v["monte_carlo"])
@@ -220,6 +225,7 @@ def main(argv: list[str] | None = None) -> int:
         q.add_argument("--capital", type=float, default=1000.0)
         if nm == "validate":
             q.add_argument("--fast", action="store_true", help="sem walk-forward")
+            q.add_argument("--strategy", choices=["trend", "meanrev"], help="valida uma estratégia sozinha")
     sub.add_parser("report")
     st = sub.add_parser("status"); st.add_argument("-n", type=int, default=15)
     sub.add_parser("halt"); sub.add_parser("resume")
