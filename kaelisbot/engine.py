@@ -293,10 +293,17 @@ class Engine:
             if not self.store.positions().get(sym):
                 self.notify.send(f"⚠️ {self.name} {sym}: compra falhou ({type(e).__name__})")
             return
-        self._open_position(sym, fill, stop, sig.atr, sig.reason, now)
+        self._open_position(sym, fill, stop, sig.atr, sig.reason, now, ref=tk.ask)
         self.store.delete(f"intent:{sym}")
 
-    def _open_position(self, sym: str, fill: Fill, stop: float, atr: float, reason: str, now: float) -> None:
+    def _track_slip(self, kind: str, ref: float, px: float) -> None:
+        if ref > 0 and px > 0:
+            bps = (px / ref - 1) * 1e4 if kind == "buy" else (ref / px - 1) * 1e4  # positivo = custo
+            hist = self.store.get("slip", [])[-199:]
+            self.store.set("slip", hist + [[time.time(), kind, round(bps, 2)]])
+
+    def _open_position(self, sym: str, fill: Fill, stop: float, atr: float, reason: str, now: float, ref: float = 0.0) -> None:
+        self._track_slip("buy", ref, fill.price)
         if fill.price - stop <= 0:
             stop = fill.price * (1 - self.cfg.risk.min_stop_pct / 100)
         pos = Position(sym, fill.amount, fill.price, fill.quote, stop, fill.price, atr, now)
@@ -361,6 +368,7 @@ class Engine:
             return
         self._sell_fail.pop(sym, None)
         self.store.delete(f"intent:{sym}")
+        self._track_slip("sell", tk.bid, fill.price)
         self._record_exit(sym, pos, fill, reason)
 
     def _record_exit(self, sym: str, pos: Position, fill: Fill, reason: str) -> None:

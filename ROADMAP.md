@@ -14,16 +14,17 @@ Reduz o risco de **falha do bot**, hoje o maior risco do projeto.
 - [ ] Testes de integração no **testnet** (Binance Spot Testnet, OKX demo) rodando em CI.
 - **Aceite:** 30 dias no testnet/paper sem divergência de estado, e um "teste de caos" (matar o processo no meio de uma ordem) recupera sozinho.
 
-**Pendente da Fase 0:** WebSocket, teto de exposição total entre exchanges, comandos `/halt` `/flatten` por Telegram, testes de integração no testnet em CI, teste de caos documentado.
+**Fase 0 concluída**, com uma exceção deliberada: WebSocket ficou de fora (a estratégia é de 1h, o stop nativo já protege entre ciclos e o REST a cada 10 s basta; só vale a pena para estratégias mais rápidas). Também feitos: teto de exposição total, `/status /halt /resume /flatten` por Telegram (só o chat autorizado), CI + teste de integração do testnet (`pytest -m integration`), testes de caos (queda após compra e após venda).
 
 ## Fase 1 — Validação rigorosa (saber se a estratégia presta)
 Reduz o risco de **operar algo que não tem vantagem**.
-- [ ] Backtest **multi-ativo em portfólio** (capital compartilhado, mesmas regras do live).
-- [ ] **Walk-forward** (otimiza numa janela, testa na seguinte) e **out-of-sample** reservado, nunca tocado ao ajustar.
-- [ ] **Monte Carlo** (embaralhar ordem dos trades) para estimar pior drawdown plausível.
-- [ ] Custos reais: taxas do seu nível, spread e slippage **medidos no paper/live** e realimentados no backtest.
-- [ ] Métricas além do retorno: expectativa por trade, Calmar, tempo em drawdown, estabilidade dos parâmetros.
-- [ ] **Relatório paper vs backtest**: se divergir muito, há bug ou custo subestimado.
+- [x] Backtest **multi-ativo em portfólio** (capital compartilhado, mesmas regras do live).
+- [x] **Walk-forward** (otimiza numa janela, testa na seguinte) e **out-of-sample** reservado, nunca tocado ao ajustar.
+- [x] **Monte Carlo** (embaralhar ordem dos trades) para estimar pior drawdown plausível.
+- [x] Custos reais: taxas do seu nível, spread e slippage **medidos no paper/live** e realimentados no backtest.
+- [x] Métricas além do retorno: expectativa por trade, Calmar, tempo em drawdown, estabilidade dos parâmetros.
+- [x] **Relatório paper vs backtest**: se divergir muito, há bug ou custo subestimado.
+- Comandos: `portfolio`, `walkforward`, `validate` (critérios automáticos PASS/FAIL), `report` (real vs backtest). *Slippage real já é medido a cada ordem.*
 - **Aceite (para ir ao live):** expectativa positiva após custos em vários ativos e períodos, drawdown simulado abaixo do limite configurado, e paper ≥ 4 semanas coerente com o backtest.
 
 ## Fase 2 — Execução mais barata e precisa

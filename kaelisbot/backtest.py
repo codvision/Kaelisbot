@@ -1,87 +1,295 @@
-"""Backtest com a MESMA estratégia/risco do modo real. Sem look-ahead: sinal no fechamento,
-execução na abertura do candle seguinte; stop avaliado intra-candle pela mínima."""
+"""Backtest de PORTFÓLIO com as mesmas regras do modo real (sizing por risco, teto de posições e de exposição,
+cooldown pós-perda, perda diária e drawdown). Sem look-ahead: sinal no fechamento, execução na abertura do
+candle seguinte; stop avaliado intra-candle pela mínima (gap executa ao pior preço)."""
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass, field
 
 import numpy as np
 import pandas as pd
 
-from .config import Config
+from .config import Config, StrategyCfg
 from .risk import RiskManager
 from .strategy import TrendStrategy
+
+MS_DAY = 86_400_000
 
 
 @dataclass
 class BtResult:
     trades: list[dict] = field(default_factory=list)
     equity: pd.Series | None = None
+    times: np.ndarray | None = None
+    halted: bool = False
 
-    def summary(self, initial: float) -> dict:
-        eq = self.equity if self.equity is not None else pd.Series([initial])
-        pnl = [t["pnl"] for t in self.trades]
-        wins, losses = [p for p in pnl if p > 0], [p for p in pnl if p <= 0]
-        dd = ((eq.cummax() - eq) / eq.cummax()).max() * 100 if len(eq) else 0.0
-        rets = eq.pct_change().dropna()
-        sharpe = float(rets.mean() / rets.std() * np.sqrt(24 * 365)) if len(rets) > 2 and rets.std() > 0 else 0.0
-        return {
-            "trades": len(pnl),
-            "retorno_%": round((eq.iloc[-1] / initial - 1) * 100, 2),
-            "max_drawdown_%": round(float(dd), 2),
-            "win_rate_%": round(len(wins) / len(pnl) * 100, 1) if pnl else 0.0,
-            "profit_factor": round(sum(wins) / abs(sum(losses)), 2) if losses and sum(losses) != 0 else float("inf") if wins else 0.0,
-            "sharpe_aprox": round(sharpe, 2),
-        }
+    def summary(self, initial: float, bars_per_year: float = 24 * 365) -> dict:
+        return metrics(self, initial, bars_per_year)
+
+
+@dataclass
+class Prepared:
+    """Séries de um par já com indicadores, em numpy (rápido para o laço)."""
+    ts: np.ndarray
+    o: np.ndarray
+    h: np.ndarray
+    l: np.ndarray
+    c: np.ndarray
+    atr: np.ndarray
+    ema_slow: np.ndarray
+    sig: np.ndarray
+    index: dict
+
+
+def prepare_symbol(df: pd.DataFrame, scfg: StrategyCfg) -> Prepared:
+    st = TrendStrategy(scfg)
+    d = st.prepare(df).reset_index(drop=True)
+    ts = d["ts"].to_numpy(dtype="int64")
+    return Prepared(ts, d["open"].to_numpy(float), d["high"].to_numpy(float), d["low"].to_numpy(float),
+                    d["close"].to_numpy(float), d["atr"].to_numpy(float), d["ema_slow"].to_numpy(float),
+                    st.entry_mask(d).to_numpy(bool), {int(t): i for i, t in enumerate(ts)})
+
+
+def metrics(res: BtResult, initial: float, bars_per_year: float = 24 * 365) -> dict:
+    eq = res.equity if res.equity is not None and len(res.equity) else pd.Series([initial])
+    pnl = np.array([t["pnl"] for t in res.trades], dtype=float)
+    rets = np.array([t["ret_pct"] for t in res.trades], dtype=float)
+    wins, losses = pnl[pnl > 0], pnl[pnl <= 0]
+    peak = eq.cummax()
+    dd_series = (peak - eq) / peak
+    r = eq.pct_change().dropna()
+    sharpe = float(r.mean() / r.std() * np.sqrt(bars_per_year)) if len(r) > 2 and r.std() > 0 else 0.0
+    total = eq.iloc[-1] / initial - 1
+    years = max(len(eq) / bars_per_year, 1e-9)
+    cagr = ((1 + total) ** (1 / years) - 1) * 100 if total > -1 else -100.0
+    maxdd = float(dd_series.max() * 100)
+    return {
+        "trades": int(len(pnl)),
+        "retorno_%": round(total * 100, 2),
+        "cagr_%": round(cagr, 2),
+        "max_drawdown_%": round(maxdd, 2),
+        "calmar": round(cagr / maxdd, 2) if maxdd > 0 else 0.0,
+        "win_rate_%": round(len(wins) / len(pnl) * 100, 1) if len(pnl) else 0.0,
+        "expectativa_%/trade": round(float(rets.mean()), 3) if len(rets) else 0.0,
+        "payoff": round(float(wins.mean() / abs(losses.mean())), 2) if len(wins) and len(losses) and losses.mean() != 0 else 0.0,
+        "profit_factor": round(float(wins.sum() / abs(losses.sum())), 2) if len(losses) and losses.sum() != 0 else (float("inf") if len(wins) else 0.0),
+        "tempo_em_drawdown_%": round(float((dd_series > 0.0001).mean() * 100), 1),
+        "sharpe_aprox": round(sharpe, 2),
+    }
+
+
+def run_portfolio(prep: dict[str, Prepared], cfg: Config, initial: float = 1000.0,
+                  start_ts: int | None = None, end_ts: int | None = None) -> BtResult:
+    rm = RiskManager(cfg.risk, cfg.costs)
+    r, mult = cfg.risk, cfg.strategy.atr_stop_mult
+    fee, slip = cfg.costs.fee_pct / 100, cfg.costs.slippage_pct / 100
+    timeline = np.unique(np.concatenate([p.ts for p in prep.values()]))
+    if start_ts is not None:
+        timeline = timeline[timeline >= start_ts]
+    if end_ts is not None:
+        timeline = timeline[timeline < end_ts]
+
+    cash, peak, halted = initial, initial, False
+    pos: dict[str, dict] = {}
+    pending: dict[str, float] = {}      # sym -> atr do sinal (executa no próximo candle)
+    last_close: dict[str, float] = {}
+    last_loss: dict[str, int] = {}
+    day, day_equity = None, initial
+    res = BtResult()
+    eq_curve = []
+
+    def equity() -> float:
+        return cash + sum(p["amount"] * last_close.get(s, p["entry"]) for s, p in pos.items())
+
+    def close(sym: str, px: float, t: int, i: int, reason: str) -> None:
+        nonlocal cash
+        p = pos.pop(sym)
+        proceeds = p["amount"] * px * (1 - fee)
+        cash += proceeds
+        pnl = proceeds - p["cost"]
+        if pnl < 0:
+            last_loss[sym] = t
+        res.trades.append({"sym": sym, "ts_in": p["t"], "ts_out": t, "i_in": p["i"], "i_out": i, "pnl": pnl,
+                           "ret_pct": (proceeds / p["cost"] - 1) * 100, "eq_ret": pnl / p["eq"], "reason": reason})
+
+    for t in timeline:
+        t = int(t)
+        d = t // MS_DAY
+        if d != day:
+            day, day_equity = d, equity()
+        # 1) entradas pendentes na abertura
+        for sym, atr in list(pending.items()):
+            pr = prep[sym]
+            i = pr.index.get(t)
+            if i is None:
+                continue
+            del pending[sym]
+            if halted or sym in pos or len(pos) >= r.max_open_positions:
+                continue
+            if t - last_loss.get(sym, -10**15) < r.cooldown_minutes * 60_000:
+                continue
+            eq_now = equity()
+            if (day_equity - eq_now) / day_equity * 100 >= r.max_daily_loss_pct:
+                continue
+            px = pr.o[i] * (1 + slip)
+            stop = px - mult * atr
+            invested = sum(p["cost"] for p in pos.values())
+            amt, _ = rm.position_size(eq_now, cash, px, stop, invested)
+            if amt > 0:
+                cost = amt * px
+                cash -= cost
+                pos[sym] = {"amount": amt * (1 - fee), "cost": cost, "entry": px, "stop": stop, "high": px,
+                            "atr": atr, "t": t, "i": i, "eq": eq_now}
+        # 2) gestão das posições + 3) novos sinais
+        for sym, pr in prep.items():
+            i = pr.index.get(t)
+            if i is None:
+                continue
+            p = pos.get(sym)
+            if p:
+                if pr.l[i] <= p["stop"]:
+                    close(sym, min(pr.o[i], p["stop"]) * (1 - slip), t, i, "stop")
+                else:
+                    p["high"] = max(p["high"], pr.h[i])
+                    a = pr.atr[i] if not np.isnan(pr.atr[i]) else p["atr"]
+                    p["stop"] = max(p["stop"], p["high"] - mult * a)
+                    if pr.c[i] < pr.ema_slow[i]:
+                        close(sym, pr.c[i] * (1 - slip), t, i, "trend_lost")
+            elif pr.sig[i] and not halted:
+                pending[sym] = float(pr.atr[i])
+            last_close[sym] = pr.c[i]
+        # 4) disjuntor de drawdown
+        eq_now = equity()
+        peak = max(peak, eq_now)
+        if not halted and (peak - eq_now) / peak * 100 >= r.max_drawdown_pct:
+            halted = True
+            res.halted = True
+            if r.flatten_on_halt:
+                for sym in list(pos):
+                    close(sym, last_close[sym] * (1 - slip), t, prep[sym].index.get(t, -1), "halt")
+                eq_now = equity()
+        eq_curve.append(eq_now)
+    res.equity = pd.Series(eq_curve)
+    res.times = timeline
+    return res
 
 
 def run_backtest(df: pd.DataFrame, cfg: Config, initial: float = 1000.0) -> BtResult:
-    st, rm = TrendStrategy(cfg.strategy), RiskManager(cfg.risk, cfg.costs)
-    d = st.prepare(df).reset_index(drop=True)
-    fee, slip = cfg.costs.fee_pct / 100, cfg.costs.slippage_pct / 100
-    cash, pos = initial, None
-    pending: tuple | None = None  # sinal gerado no candle anterior
-    eq, res = [], BtResult()
-    for i in range(len(d)):
-        row = d.iloc[i]
-        # 1) executa entrada pendente na abertura
-        if pending and pos is None:
-            sig = pending
-            px = row["open"] * (1 + slip)
-            stop = px - cfg.strategy.atr_stop_mult * sig.atr
-            equity_now = cash
-            amt, _ = rm.position_size(equity_now, cash, px, stop)
-            if amt > 0:
-                cost = amt * px
-                net = amt * (1 - fee)
-                cash -= cost
-                pos = {"amount": net, "cost": cost, "entry": px, "stop": stop, "high": px, "atr": sig.atr, "i": i}
-        pending = None
-        # 2) gerencia posição dentro do candle
-        if pos:
-            if row["low"] <= pos["stop"]:
-                exit_px = min(row["open"], pos["stop"]) * (1 - slip)
-                reason = "stop"
-            else:
-                exit_px = None
-            if exit_px is None:
-                pos["high"] = max(pos["high"], row["high"])
-                pos["stop"] = st.trail(pos["stop"], pos["high"], float(row["atr"]) if not pd.isna(row["atr"]) else pos["atr"])
-                if st.trend_lost(row):
-                    exit_px, reason = row["close"] * (1 - slip), "trend_lost"
-            if exit_px is not None:
-                gross = pos["amount"] * exit_px
-                proceeds = gross * (1 - fee)
-                cash += proceeds
-                res.trades.append({"i_in": pos["i"], "i_out": i, "pnl": proceeds - pos["cost"], "reason": reason,
-                                   "ret_%": (proceeds / pos["cost"] - 1) * 100})
-                pos = None
-        # 3) sinal no fechamento (executa no próximo candle)
-        if pos is None:
-            pending = st.entry(row)
-        mark = cash + (pos["amount"] * row["close"] if pos else 0.0)
-        eq.append(mark)
-    res.equity = pd.Series(eq)
-    return res
+    """Um par só (atalho)."""
+    return run_portfolio({"X": prepare_symbol(df, cfg.strategy)}, cfg, initial)
+
+
+# ---------------- Monte Carlo ----------------
+def monte_carlo(trades: list[dict], n: int = 2000, seed: int = 7, max_dd_limit: float = 12.0) -> dict:
+    """Reamostra a ORDEM e a composição dos trades (bootstrap) para estimar o pior drawdown plausível."""
+    if len(trades) < 5:
+        return {"erro": "poucos trades para Monte Carlo"}
+    rets = np.array([t["eq_ret"] for t in trades], dtype=float)
+    rng = np.random.default_rng(seed)
+    draws = rng.choice(rets, size=(n, len(rets)), replace=True)
+    curves = np.cumprod(1 + draws, axis=1)
+    peaks = np.maximum.accumulate(np.concatenate([np.ones((n, 1)), curves], axis=1), axis=1)[:, 1:]
+    dd = ((peaks - curves) / peaks).max(axis=1) * 100
+    final = (curves[:, -1] - 1) * 100
+    return {"retorno_p5_%": round(float(np.percentile(final, 5)), 1), "retorno_p50_%": round(float(np.percentile(final, 50)), 1),
+            "retorno_p95_%": round(float(np.percentile(final, 95)), 1),
+            "drawdown_p50_%": round(float(np.percentile(dd, 50)), 1), "drawdown_p95_%": round(float(np.percentile(dd, 95)), 1),
+            "prob_perda_%": round(float((final < 0).mean() * 100), 1),
+            "prob_dd>limite_%": round(float((dd >= max_dd_limit).mean() * 100), 1)}
+
+
+# ---------------- Walk-forward ----------------
+DEFAULT_GRID = {"adx_min": [18.0, 22.0, 26.0], "atr_stop_mult": [2.0, 2.5, 3.5], "breakout": [20, 40]}
+
+
+def _grid(grid: dict) -> list[dict]:
+    combos = [{}]
+    for k, vals in grid.items():
+        combos = [{**c, k: v} for c in combos for v in vals]
+    return combos
+
+
+def walk_forward(dfs: dict[str, pd.DataFrame], cfg: Config, grid: dict | None = None, train_bars: int = 24 * 180,
+                 test_bars: int = 24 * 60, initial: float = 1000.0, min_trades: int = 8) -> dict:
+    """Otimiza na janela de treino, aplica na janela seguinte (nunca vista) e encadeia os resultados fora da amostra."""
+    combos = _grid(grid or DEFAULT_GRID)
+    cache: dict[tuple, dict[str, Prepared]] = {}
+
+    def prepared(params: dict) -> dict[str, Prepared]:
+        key = tuple(sorted(params.items()))
+        if key not in cache:
+            sc = dataclasses.replace(cfg.strategy, **params)
+            cache[key] = {s: prepare_symbol(df, sc) for s, df in dfs.items()}
+        return cache[key]
+
+    all_ts = np.unique(np.concatenate([df["ts"].to_numpy("int64") for df in dfs.values()]))
+    warm = max(250, cfg.strategy.ema_trend + 50)
+    start = warm
+    windows, oos_trades, oos_rets = [], [], []
+    while start + train_bars + test_bars <= len(all_ts):
+        t0, t1, t2 = all_ts[start], all_ts[start + train_bars], all_ts[start + train_bars + test_bars - 1] + 1
+        best, best_score = None, -1e18
+        for params in combos:
+            c2 = dataclasses.replace(cfg, strategy=dataclasses.replace(cfg.strategy, **params))
+            m = run_portfolio(prepared(params), c2, initial, int(t0), int(t1))
+            sm = m.summary(initial)
+            if sm["trades"] < min_trades:
+                continue
+            score = sm["retorno_%"] / max(sm["max_drawdown_%"], 2.0)
+            if score > best_score:
+                best, best_score = (params, sm), score
+        if best is None:
+            best = ({}, None)
+        params = best[0]
+        c2 = dataclasses.replace(cfg, strategy=dataclasses.replace(cfg.strategy, **params))
+        oos = run_portfolio(prepared(params), c2, initial, int(t1), int(t2))
+        osm = oos.summary(initial)
+        windows.append({"treino": best[1]["retorno_%"] if best[1] else None, "params": params,
+                        "oos_retorno_%": osm["retorno_%"], "oos_dd_%": osm["max_drawdown_%"], "oos_trades": osm["trades"]})
+        oos_trades += oos.trades
+        oos_rets.append(osm["retorno_%"] / 100)
+        start += test_bars
+    chained = float(np.prod([1 + r for r in oos_rets]) - 1) * 100 if oos_rets else 0.0
+    from collections import Counter
+    common = Counter(tuple(sorted(w["params"].items())) for w in windows).most_common(1)
+    stable = common[0][1] / len(windows) * 100 if windows else 0.0
+    is_avg = np.mean([w["treino"] for w in windows if w["treino"] is not None]) if windows else 0.0
+    oos_avg = np.mean([w["oos_retorno_%"] for w in windows]) if windows else 0.0
+    return {"windows": windows, "oos_encadeado_%": round(chained, 2), "oos_trades": len(oos_trades),
+            "oos_janelas_positivas_%": round(float(np.mean([w["oos_retorno_%"] > 0 for w in windows]) * 100), 1) if windows else 0.0,
+            "estabilidade_params_%": round(stable, 1),
+            "eficiencia_oos/is": round(float(oos_avg / is_avg), 2) if is_avg else 0.0,
+            "trades": oos_trades}
+
+
+# ---------------- Critérios de promoção ----------------
+def validate(dfs: dict[str, pd.DataFrame], cfg: Config, initial: float = 1000.0, walk: bool = True) -> dict:
+    """Roda os critérios do ROADMAP (Fase 1) e devolve PASS/FAIL por critério."""
+    prep = {s: prepare_symbol(df, cfg.strategy) for s, df in dfs.items()}
+    base = run_portfolio(prep, cfg, initial)
+    sm = base.summary(initial)
+    harsh_cfg = dataclasses.replace(cfg, costs=dataclasses.replace(cfg.costs, fee_pct=cfg.costs.fee_pct * 2,
+                                                                  slippage_pct=cfg.costs.slippage_pct * 2))
+    harsh = run_portfolio(prep, harsh_cfg, initial).summary(initial)
+    mc = monte_carlo(base.trades, max_dd_limit=cfg.risk.max_drawdown_pct)
+    checks = [
+        ("amostra mínima (>= 30 trades)", sm["trades"] >= 30, f"{sm['trades']} trades"),
+        ("expectativa > 0 após custos", sm["expectativa_%/trade"] > 0, f"{sm['expectativa_%/trade']}%/trade"),
+        ("expectativa > 0 com custos 2x", harsh["expectativa_%/trade"] > 0, f"{harsh['expectativa_%/trade']}%/trade"),
+        ("drawdown do backtest < limite", sm["max_drawdown_%"] < cfg.risk.max_drawdown_pct, f"{sm['max_drawdown_%']}%"),
+    ]
+    if "drawdown_p95_%" in mc:
+        checks.append(("Monte Carlo: DD p95 < limite", mc["drawdown_p95_%"] < cfg.risk.max_drawdown_pct, f"{mc['drawdown_p95_%']}%"))
+    wf = None
+    if walk:
+        wf = walk_forward(dfs, cfg, initial=initial)
+        if not wf["windows"]:
+            checks.append(("walk-forward: dados suficientes (>= ~8 meses de candles)", False, "nenhuma janela completa; use --days maior"))
+        else:
+            checks += [("walk-forward: retorno OOS > 0", wf["oos_encadeado_%"] > 0, f"{wf['oos_encadeado_%']}%"),
+                       ("walk-forward: >= 50% janelas positivas", wf["oos_janelas_positivas_%"] >= 50, f"{wf['oos_janelas_positivas_%']}%")]
+    return {"summary": sm, "custos_2x": harsh, "monte_carlo": mc, "walk_forward": wf,
+            "checks": checks, "aprovado": all(ok for _, ok, _ in checks)}
 
 
 def fetch_history(ex, symbol: str, timeframe: str, days: int) -> pd.DataFrame:

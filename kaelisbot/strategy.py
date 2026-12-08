@@ -46,6 +46,13 @@ class TrendStrategy:
         out["don_high"] = out["high"].rolling(c.breakout).max().shift(1)
         return out
 
+    def entry_mask(self, d: pd.DataFrame) -> pd.Series:
+        """Versão vetorizada de entry() (mesma regra) para backtests rápidos."""
+        c = self.cfg
+        m = ((d["close"] > d["ema_trend"]) & (d["ema_fast"] > d["ema_slow"]) & (d["adx"] >= c.adx_min)
+             & (d["close"] > d["don_high"]) & (d["rsi"] <= c.rsi_max))
+        return m.fillna(False) & d[["ema_trend", "ema_slow", "adx", "atr", "don_high", "rsi"]].notna().all(axis=1)
+
     def entry(self, row: pd.Series) -> EntrySignal | None:
         c = self.cfg
         needed = ("ema_trend", "ema_slow", "adx", "atr", "don_high", "rsi")

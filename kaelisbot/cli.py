@@ -90,6 +90,80 @@ def cmd_backtest(cfg, a) -> int:
     return 0
 
 
+def _load_dfs(cfg, a) -> dict:
+    """Histórico por par: de uma pasta de CSVs (BTC-USDT.csv) ou da API pública (com cache em data/history)."""
+    import pandas as pd
+    from .backtest import fetch_history
+    from .config import ExchangeCfg
+    from .exchange import BaseExchange, public_client
+    syms = [x.strip() for x in a.symbols.split(",")] if a.symbols else list(
+        (cfg.exchanges.get(a.exchange) or ExchangeCfg()).symbols)
+    out, ex = {}, None
+    for sym in syms:
+        fname = sym.replace("/", "-") + ".csv"
+        if a.csv_dir and (Path(a.csv_dir) / fname).exists():
+            out[sym] = pd.read_csv(Path(a.csv_dir) / fname)[["ts", "open", "high", "low", "close", "volume"]]
+            continue
+        cache = cfg.data_path / "history" / f"{a.exchange}_{cfg.strategy.timeframe}_{fname}"
+        if cache.exists() and time.time() - cache.stat().st_mtime < 86400:
+            out[sym] = pd.read_csv(cache)
+            continue
+        ex = ex or BaseExchange(a.exchange, ExchangeCfg(), public_client(a.exchange))
+        out[sym] = fetch_history(ex, sym, cfg.strategy.timeframe, a.days)
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        out[sym].to_csv(cache, index=False)
+        print(f"  {sym}: {len(out[sym])} candles")
+    return out
+
+
+def _print_dict(d: dict, indent: int = 2) -> None:
+    for k, v in d.items():
+        print(f"{' ' * indent}{k:>24}: {v}")
+
+
+def cmd_portfolio(cfg, a) -> int:
+    from .backtest import monte_carlo, prepare_symbol, run_portfolio
+    dfs = _load_dfs(cfg, a)
+    res = run_portfolio({s: prepare_symbol(d, cfg.strategy) for s, d in dfs.items()}, cfg, a.capital)
+    print("\n== Portfólio =="); _print_dict(res.summary(a.capital))
+    print("\n== Monte Carlo (reamostragem dos trades) =="); _print_dict(monte_carlo(res.trades, max_dd_limit=cfg.risk.max_drawdown_pct))
+    return 0
+
+
+def cmd_walkforward(cfg, a) -> int:
+    from .backtest import walk_forward
+    wf = walk_forward(_load_dfs(cfg, a), cfg, initial=a.capital)
+    for i, w in enumerate(wf.pop("windows"), 1):
+        print(f"  janela {i}: treino={w['treino']}%  OOS={w['oos_retorno_%']}% (dd {w['oos_dd_%']}%, {w['oos_trades']} trades)  params={w['params']}")
+    wf.pop("trades")
+    print("\n== Fora da amostra =="); _print_dict(wf)
+    return 0
+
+
+def cmd_validate(cfg, a) -> int:
+    """Critérios de promoção para o live (Fase 1 do ROADMAP)."""
+    from .backtest import validate
+    v = validate(_load_dfs(cfg, a), cfg, a.capital, walk=not a.fast)
+    print("\n== Resumo =="); _print_dict(v["summary"])
+    print("\n== Custos 2x =="); _print_dict(v["custos_2x"])
+    print("\n== Monte Carlo =="); _print_dict(v["monte_carlo"])
+    print("\n== Critérios ==")
+    for name, ok, val in v["checks"]:
+        print(f"  [{'OK' if ok else 'FALHA'}] {name}: {val}")
+    print("\nRESULTADO:", "APROVADO para paper/live pequeno" if v["aprovado"] else "REPROVADO — não use dinheiro real")
+    return 0 if v["aprovado"] else 1
+
+
+def cmd_report(cfg, a) -> int:
+    from .report import realized_report
+    from .store import Store
+    for name in cfg.exchanges:
+        p = cfg.data_path / f"{name}.sqlite"
+        if p.exists():
+            print(f"== {name} (real/paper) =="); _print_dict(realized_report(Store(p)))
+    return 0
+
+
 def cmd_status(cfg, a) -> int:
     from .store import Store
     for name in cfg.exchanges:
@@ -135,6 +209,15 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--exchange", default="binance", choices=["binance", "okx"])
     b.add_argument("--symbol", default="BTC/USDT"); b.add_argument("--days", type=int, default=365)
     b.add_argument("--csv"); b.add_argument("--capital", type=float, default=1000.0)
+    for nm in ("portfolio", "walkforward", "validate"):
+        q = sub.add_parser(nm)
+        q.add_argument("--exchange", default="binance", choices=["binance", "okx"])
+        q.add_argument("--symbols", help="BTC/USDT,ETH/USDT (padrão: pares do config)")
+        q.add_argument("--days", type=int, default=730); q.add_argument("--csv-dir")
+        q.add_argument("--capital", type=float, default=1000.0)
+        if nm == "validate":
+            q.add_argument("--fast", action="store_true", help="sem walk-forward")
+    sub.add_parser("report")
     st = sub.add_parser("status"); st.add_argument("-n", type=int, default=15)
     sub.add_parser("halt"); sub.add_parser("resume")
     a = ap.parse_args(argv)
@@ -144,7 +227,8 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigError as e:
         print(f"Erro de configuração: {e}", file=sys.stderr)
         return 2
-    return {"run": cmd_run, "check": cmd_check, "backtest": cmd_backtest, "status": cmd_status,
+    return {"run": cmd_run, "check": cmd_check, "backtest": cmd_backtest, "status": cmd_status, "portfolio": cmd_portfolio, "walkforward": cmd_walkforward,
+            "validate": cmd_validate, "report": cmd_report,
             "halt": cmd_halt, "resume": cmd_resume}[a.cmd](cfg, a)
 
 
