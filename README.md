@@ -36,7 +36,7 @@ python -m kaelisbot status | halt | resume
 `halt` bloqueia novas entradas (posições continuam protegidas). Alertas opcionais no Telegram (`.env`).
 
 ## Fases de evolução (ver ROADMAP.md)
-Fases 0-5 implementadas. Comandos úteis:
+Fases 0-6 implementadas (ver `ROADMAP.md` e `docs/RUNBOOK.md`). Comandos úteis:
 ```bash
 python -m kaelisbot validate --days 730                  # critérios de promoção (PASS/FAIL), custos 2x, Monte Carlo, walk-forward
 python -m kaelisbot validate --strategy meanrev --fast   # uma estratégia sozinha
@@ -44,6 +44,9 @@ python -m kaelisbot report                               # real/paper vs. espera
 pip install -r requirements-ml.txt
 python -m kaelisbot ml-train --days 1095                 # treina e valida (purged k-fold) o filtro de sinais
 python -m kaelisbot ml-report                            # evidência do modo sombra
+python -m kaelisbot why --symbol BTC/USDT                # por que comprou / vendeu / descartou cada sinal
+python -m kaelisbot dashboard                            # painel HTML (ou `serve` em 127.0.0.1 + túnel SSH)
+python -m kaelisbot backup | review | resume-strategy trend
 ```
 Retreino mensal (cron): `0 4 1 * * cd /opt/kaelisbot && .venv/bin/python -m kaelisbot ml-train >> logs/ml.log 2>&1`.
 `ml.mode` e `enabled_strategies: [trend, meanrev]` vêm **desligados**: ative um de cada vez, só depois do `validate` e de semanas em paper.

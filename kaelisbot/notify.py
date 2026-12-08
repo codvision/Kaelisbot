@@ -2,17 +2,18 @@
 from __future__ import annotations
 
 import logging
-import os
 import urllib.parse
 import urllib.request
+
+from .vault import secret
 
 log = logging.getLogger("kaelisbot.notify")
 
 
 class Notifier:
     def __init__(self) -> None:
-        self.token = os.environ.get("TELEGRAM_BOT_TOKEN")
-        self.chat = os.environ.get("TELEGRAM_CHAT_ID")
+        self.token = secret("TELEGRAM_BOT_TOKEN")
+        self.chat = secret("TELEGRAM_CHAT_ID")
 
     def send(self, text: str) -> None:
         log.info("NOTIFY %s", text)

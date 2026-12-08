@@ -1,4 +1,3 @@
-import pytest
 
 from kaelisbot.control import TelegramControl, handle_command
 from tests.test_engine import build, force_entry_df

@@ -70,7 +70,7 @@ def prepare_all(dfs: dict, cfg: Config, scfg: StrategyCfg | None = None) -> dict
     return {sym: prepare_symbol(df, scfg or cfg.strategy, mr=mr) for sym, df in dfs.items()}
 
 
-def _with_mr(pr: "Prepared", df: pd.DataFrame, mr: MeanRevCfg) -> "Prepared":
+def _with_mr(pr: Prepared, df: pd.DataFrame, mr: MeanRevCfg) -> Prepared:
     ms = MeanReversionStrategy(mr)
     d = ms.prepare(df).reset_index(drop=True)
     pr.sigs["meanrev"] = ms.entry_mask(d).to_numpy(bool)

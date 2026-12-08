@@ -3,7 +3,6 @@ import pytest
 
 from kaelisbot.config import CostsCfg, ExchangeCfg, ExecutionCfg
 from kaelisbot.exchange import Fill, LiveExchange
-from tests.conftest import make_trend
 from tests.test_engine import build, force_entry_df
 
 
@@ -171,7 +170,7 @@ def test_okx_stop_is_conditional_cash_and_orders_use_cash_mode():
     _, (_, cost, p) = c.calls[-1]
     assert p == {"clientOrderId": "kbabc", "tdMode": "cash"} and cost == 600.0
     assert f.amount == pytest.approx(0.01 - 0.00001)                # taxa em BTC reduz o líquido
-    assert len(("kbabc" + "x" * 20)) <= 32 and ex.free_base("BTC/USDT") == 1.0
+    assert len("kbabc" + "x" * 20) <= 32 and ex.free_base("BTC/USDT") == 1.0
 
 
 def test_stop_amount_clamped_to_free_balance():

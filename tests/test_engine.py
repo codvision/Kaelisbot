@@ -33,7 +33,6 @@ def test_enter_then_stop_out(cfg):
     df = force_entry_df()
     eng, store, client = build(cfg, df)
     # candle "forming" extra para o último fechado ser o fim de df
-    t = now_for(df)
     # procura um instante em que a estratégia dá sinal
     entered = False
     for cut in range(300, 400):

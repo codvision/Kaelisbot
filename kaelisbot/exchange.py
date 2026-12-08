@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import logging
-import math
 import os
 import time
 import uuid
@@ -13,6 +12,7 @@ import pandas as pd
 
 from .config import CostsCfg, ExchangeCfg, ExecutionCfg
 from .store import Store
+from .vault import secret
 
 log = logging.getLogger("kaelisbot.exchange")
 
@@ -156,13 +156,13 @@ class LiveExchange(BaseExchange):
         self.costs, self.execution = costs, execution or ExecutionCfg()
         if client is None:
             key_env, sec_env, pass_env = ENV_KEYS[name]
-            key, sec = os.environ.get(key_env), os.environ.get(sec_env)
+            key, sec = secret(key_env), secret(sec_env)
             if not key or not sec:
                 raise RuntimeError(f"defina {key_env} e {sec_env} no ambiente (.env)")
             params = {"apiKey": key, "secret": sec, "enableRateLimit": True,
                       "options": {"defaultType": "spot", "adjustForTimeDifference": True}}
             if pass_env:
-                pw = os.environ.get(pass_env)
+                pw = secret(pass_env)
                 if not pw:
                     raise RuntimeError(f"defina {pass_env} no ambiente (.env)")
                 params["password"] = pw

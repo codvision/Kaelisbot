@@ -2,6 +2,7 @@
 mode: paper            # paper = simulação com preços reais (padrão) | live = dinheiro real
 data_dir: data
 log_level: INFO
+log_json: false        # true = logs em JSON, um evento por linha
 loop_seconds: 10       # frequência de checagem de stops/preço
 
 costs:                 # usado em simulação, dimensionamento e backtest
@@ -59,6 +60,13 @@ meanrev:                      # reversão à média para mercado lateral (long-o
   atr_stop_mult: 1.5
   max_hold_bars: 24
   trend_floor_pct: 8
+
+ops:
+  daily_report: true          # resumo diário/semanal no Telegram
+  backup_keep: 14             # backups diários do estado (data/backups)
+  review_days: 90             # revisão mensal compara a expectativa real destes dias com a do backtest aprovado
+  review_min_trades: 20
+  auto_disable: true          # estratégia fora do intervalo previsto é desligada (e você é avisado)
 
 ml:                           # meta-labeling (Fase 5) — comece em `shadow` e só vá a `active` após 8 semanas
   mode: "off"                 # "off" (entre aspas) | shadow (registra, não age) | active (filtra sinais fracos)

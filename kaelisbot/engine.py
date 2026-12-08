@@ -9,7 +9,6 @@ import signal
 import urllib.request
 import threading
 import time
-from pathlib import Path
 
 from . import adaptive as ad
 from . import indicators as ind
@@ -106,6 +105,7 @@ class Engine:
         if not self._started:
             self.start()
         now = now or time.time()
+        t_start = time.time()
         self._drain_commands()
         if self.store.get("halted"):
             self._manage_open(now)  # mesmo travado, posições abertas continuam protegidas
@@ -146,11 +146,23 @@ class Engine:
         if now - self._last_snapshot > 300:
             self.store.add_equity(now, equity)
             self._last_snapshot = now
+        lat = self.store.get("tick_ms", [])[-199:]
+        self.store.set("tick_ms", lat + [round((time.time() - t_start) * 1000)])
+        self._daily(now, equity)
 
     def ml(self, strategy: str) -> MLRuntime:
         if strategy not in self._ml:
             self._ml[strategy] = MLRuntime(self.cfg, self.store, strategy)
         return self._ml[strategy]
+
+    def _skip(self, sym: str, strategy: str, reason: str, level: int = logging.INFO, **detail) -> None:
+        """Registra por que um sinal NÃO virou operação (trilha de auditoria + log)."""
+        log.log(level, "%s %s: sinal descartado — %s", self.name, sym, reason)
+        self.store.add_decision(time.time(), sym, strategy, "skip", reason, detail)
+
+    def _daily(self, now: float, equity: float) -> None:
+        from . import ops
+        ops.daily_tasks(self, now)
 
     def _strat(self, pos: Position):
         return self.strategies.get(pos.strategy) or self.strategy
@@ -271,7 +283,9 @@ class Engine:
             if why:
                 self._close(sym, why)
         elif allow_entries and self._data_ok(df, sym):
-            for st in self.strategies.values():   # regimes disjuntos: normalmente só uma dispara
+            for st in self.strategies.values():
+                if self.store.get(f"strategy_off:{st.name}"):
+                    continue  # desligada pela revisão periódica de desempenho   # regimes disjuntos: normalmente só uma dispara
                 row = st.prepare(df).iloc[-1]
                 sig = st.entry(row)
                 if sig:
@@ -329,32 +343,33 @@ class Engine:
         r = self.cfg.risk
         positions = self.store.positions()
         if len(positions) >= r.max_open_positions:
+            self._skip(sym, sig.strategy, f"máximo de {r.max_open_positions} posições abertas")
             return
         if now - self.store.last_loss_ts(sym) < r.cooldown_minutes * 60:
-            log.info("%s %s: em cooldown pós-perda", self.name, sym)
+            self._skip(sym, sig.strategy, "cooldown pós-perda")
             return
         t0 = time.time()
         tk = self.ex.ticker(sym)
         if time.time() - t0 > r.max_api_latency_s:
-            log.warning("%s %s: API lenta (%.1fs); sem nova posição", self.name, sym, time.time() - t0)
+            self._skip(sym, sig.strategy, f"API lenta ({time.time() - t0:.1f}s)", logging.WARNING)
             return
         spread = (tk.ask - tk.bid) / tk.ask * 100 if tk.ask else 99
         if spread > r.max_spread_pct:
-            log.info("%s %s: spread %.3f%% alto; ignorando sinal", self.name, sym, spread)
+            self._skip(sym, sig.strategy, f"spread {spread:.3f}% acima do limite", spread=spread)
             return
         if tk.ask > signal_close * (1 + r.max_chase_pct / 100):
-            log.info("%s %s: preço já fugiu do sinal; ignorando", self.name, sym)
+            self._skip(sym, sig.strategy, "preço já fugiu do fechamento do sinal", ask=tk.ask, close=signal_close)
             return
         e = self.cfg.execution
         if tk.quote_volume and tk.quote_volume < e.min_24h_volume_quote:
-            log.info("%s %s: liquidez baixa (%.0f/24h); ignorando", self.name, sym, tk.quote_volume)
+            self._skip(sym, sig.strategy, f"liquidez baixa ({tk.quote_volume:.0f}/24h)")
             return
         stop = tk.ask - self.strategies[sig.strategy].stop_mult * sig.atr
         equity = self.equity({s: self.ex.ticker(s).last for s in positions})
         mult, block = self._risk_context(sym, df) if df is not None else (1.0, "")
         mult *= ad.strategy_weight(sig.strategy, self.store.recent_pnls(50, sig.strategy), self.cfg.risk)
         if block:
-            log.info("%s %s: entrada bloqueada — %s", self.name, sym, block)
+            self._skip(sym, sig.strategy, block)
             return
         ml_p = -1.0
         if self.cfg.ml.mode != "off" and df is not None and self._ref_df is not None:
@@ -372,7 +387,7 @@ class Engine:
                         log.info("%s %s: ML[%s] p=%.2f (limiar %.2f)", self.name, sym, mode, p, rt.art["threshold"])
                         if mode == "active" and p < rt.art["threshold"]:
                             self.store.set("ml_skips", (self.store.get("ml_skips") or 0) + 1)
-                            log.info("%s %s: ML barrou o sinal fraco", self.name, sym)
+                            self._skip(sym, sig.strategy, f"ML barrou sinal fraco (p={p:.2f} < {rt.art['threshold']:.2f})", p=p)
                             return
         amount, why = self.risk.position_size(equity, self.available(), tk.ask, stop,
                                               invested=sum(p.entry_cost for p in positions.values()),
@@ -383,7 +398,7 @@ class Engine:
             amount = min(amount, tk.quote_volume * e.max_order_pct_of_volume / 100 / tk.ask)
         amount = self.ex.round_amount(sym, amount) if amount > 0 else 0.0
         if amount <= 0 or amount < self.ex.min_amount(sym) or amount * tk.ask < self.ex.min_cost(sym) * 1.02:
-            log.info("%s %s: ordem inviável (%s, qtd=%s)", self.name, sym, why, amount)
+            self._skip(sym, sig.strategy, f"ordem inviável: {why}", amount=amount)
             return
         cid = new_client_id()
         cids = [cid]
@@ -400,7 +415,7 @@ class Engine:
             return
         if fill is None:
             self.store.delete(f"intent:{sym}")
-            log.info("%s %s: entrada não executada", self.name, sym)
+            self._skip(sym, sig.strategy, "ordem limit não executou")
             return
         self._open_position(sym, fill, stop, sig.atr, sig.reason, now, ref=tk.ask, strategy=sig.strategy, ml_p=ml_p)
         self.store.delete(f"intent:{sym}")
@@ -445,6 +460,7 @@ class Engine:
 
     def _open_position(self, sym: str, fill: Fill, stop: float, atr: float, reason: str, now: float, ref: float = 0.0, strategy: str = "trend", ml_p: float = -1.0) -> None:
         self._track_slip("buy", ref, fill.price)
+        self.store.add_decision(now, sym, strategy, "enter", reason, {"price": fill.price, "amount": fill.amount, "stop": stop, "ml_p": ml_p})
         if fill.price - stop <= 0:
             stop = fill.price * (1 - self.cfg.risk.min_stop_pct / 100)
         pos = Position(sym, fill.amount, fill.price, fill.quote, stop, fill.price, atr, now, strategy, ml_p)
@@ -527,6 +543,7 @@ class Engine:
         ratio = min(1.0, fill.amount / pos.amount) if pos.amount else 1.0
         pnl = (fill.quote - fill.fee_quote) - pos.entry_cost * ratio
         self.store.add_trade(time.time(), sym, "sell", fill.amount, fill.price, fill.fee_quote, pnl, reason, pos.strategy)
+        self.store.add_decision(time.time(), sym, pos.strategy, "exit", reason, {"price": fill.price, "pnl": round(pnl, 4)})
         remaining = pos.amount - fill.amount
         if ratio < 0.999 and remaining * fill.price >= self.ex.min_cost(sym):
             pos.amount, pos.entry_cost = remaining, pos.entry_cost * (1 - ratio)

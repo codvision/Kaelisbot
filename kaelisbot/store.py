@@ -40,9 +40,48 @@ class Store:
             CREATE TABLE IF NOT EXISTS equity(ts REAL, equity REAL);
             """
         )
-        cols = [r[1] for r in self.db.execute("PRAGMA table_info(trades)")]
-        if "strategy" not in cols:  # migração de bancos antigos
-            self.db.execute("ALTER TABLE trades ADD COLUMN strategy TEXT DEFAULT 'trend'")
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """Migrações versionadas (PRAGMA user_version). Idempotentes: servem para bancos de qualquer versão antiga."""
+        def v1(db):  # trades.strategy
+            if "strategy" not in [r[1] for r in db.execute("PRAGMA table_info(trades)")]:
+                db.execute("ALTER TABLE trades ADD COLUMN strategy TEXT DEFAULT 'trend'")
+
+        def v2(db):  # trilha de auditoria das decisões
+            db.execute("CREATE TABLE IF NOT EXISTS decisions(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, symbol TEXT, "
+                       "strategy TEXT, action TEXT, reason TEXT, detail TEXT)")
+            db.execute("CREATE INDEX IF NOT EXISTS ix_dec_sym ON decisions(symbol, id)")
+
+        current = self.db.execute("PRAGMA user_version").fetchone()[0]
+        for i, fn in enumerate((v1, v2), start=1):
+            if i > current:
+                fn(self.db)
+                self.db.execute(f"PRAGMA user_version={i}")
+
+    SCHEMA_VERSION = 2
+
+    def add_decision(self, ts: float, symbol: str, strategy: str, action: str, reason: str, detail: dict | None = None) -> None:
+        with self.lock:
+            self.db.execute("INSERT INTO decisions(ts,symbol,strategy,action,reason,detail) VALUES(?,?,?,?,?,?)",
+                            (ts, symbol, strategy, action, reason, json.dumps(detail or {}, default=str)))
+            self.db.execute("DELETE FROM decisions WHERE id < (SELECT MAX(id) FROM decisions) - 5000")
+
+    def decisions(self, limit: int = 30, symbol: str | None = None) -> list[tuple]:
+        q, a = "SELECT ts,symbol,strategy,action,reason,detail FROM decisions", []
+        if symbol:
+            q, a = q + " WHERE symbol=?", [symbol]
+        with self.lock:
+            return self.db.execute(q + " ORDER BY id DESC LIMIT ?", (*a, limit)).fetchall()
+
+    def backup_to(self, path: str | Path) -> None:
+        """Cópia consistente com o banco em uso (API de backup online do SQLite)."""
+        dst = sqlite3.connect(str(path))
+        try:
+            with self.lock:
+                self.db.backup(dst)
+        finally:
+            dst.close()
 
     # kv
     def get(self, k: str, default=None):

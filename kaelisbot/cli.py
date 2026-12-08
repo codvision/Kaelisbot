@@ -24,7 +24,8 @@ def _env() -> None:
 
 def _logging(cfg) -> None:
     Path("logs").mkdir(exist_ok=True)
-    fmt = logging.Formatter("%(asctime)s %(levelname)s [%(name)s] %(message)s")
+    from .ops import JsonFormatter
+    fmt = JsonFormatter() if cfg.log_json else logging.Formatter("%(asctime)s %(levelname)s [%(name)s] %(message)s")
     root = logging.getLogger()
     root.setLevel(cfg.log_level)
     for h in (logging.StreamHandler(sys.stdout),
@@ -38,6 +39,8 @@ def cmd_run(cfg, a) -> int:
     if a.mode:
         cfg.mode = a.mode
     _logging(cfg)
+    from .ops import snapshot_config
+    logging.getLogger("kaelisbot").info("config hash=%s", snapshot_config(Path(a.config), cfg))
     if cfg.mode == "live":
         logging.getLogger().warning("MODO LIVE — dinheiro real")
     run_forever(cfg)
@@ -159,6 +162,11 @@ def cmd_validate(cfg, a) -> int:
     for name, ok, val in v["checks"]:
         print(f"  [{'OK' if ok else 'FALHA'}] {name}: {val}")
     print("\nRESULTADO:", "APROVADO para paper/live pequeno" if v["aprovado"] else "REPROVADO — não use dinheiro real")
+    if v["aprovado"]:
+        from .ops import save_baseline
+        for strat in ([a.strategy] if a.strategy else cfg.enabled_strategies):
+            save_baseline(cfg, strat, v["summary"])
+        print("Baseline salvo (data/baseline.json): a revisão mensal compara o desempenho real com ele.")
     return 0 if v["aprovado"] else 1
 
 
@@ -208,6 +216,78 @@ def cmd_ml_report(cfg, a) -> int:
     return 0
 
 
+def cmd_dashboard(cfg, a) -> int:
+    from .ops import render_dashboard
+    out = Path(a.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(render_dashboard(cfg))
+    print(f"painel gerado em {out}")
+    return 0
+
+
+def cmd_serve(cfg, a) -> int:
+    """Painel somente leitura em 127.0.0.1 (acesse por túnel SSH: ssh -L 8787:127.0.0.1:8787 servidor)."""
+    import http.server
+    from .ops import render_dashboard
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            body = render_dashboard(cfg).encode()
+            self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+
+        def log_message(self, *a):  # silencioso
+            pass
+
+    print(f"painel em http://127.0.0.1:{a.port} (somente local; use túnel SSH). Ctrl+C para sair")
+    http.server.ThreadingHTTPServer(("127.0.0.1", a.port), H).serve_forever()
+    return 0
+
+
+def cmd_why(cfg, a) -> int:
+    """Trilha de auditoria: por que o bot comprou / vendeu / descartou um sinal."""
+    from .store import Store
+    for name in cfg.exchanges:
+        p = cfg.data_path / f"{name}.sqlite"
+        if p.exists():
+            print(f"== {name} ==")
+            for ts, sym, strat, act, why, det in Store(p).decisions(a.n, a.symbol):
+                print(f"  {time.strftime('%m-%d %H:%M', time.gmtime(ts))} {sym:10} {strat:8} {act:5} {why}  {det if det != '{}' else ''}")
+    return 0
+
+
+def cmd_backup(cfg, a) -> int:
+    from .ops import backup_rotate
+    from .store import Store
+    for name in cfg.exchanges:
+        p = cfg.data_path / f"{name}.sqlite"
+        if p.exists():
+            print("backup:", backup_rotate(Store(p), cfg, name, cfg.ops.backup_keep))
+    return 0
+
+
+def cmd_review(cfg, a) -> int:
+    from .ops import review_strategies
+    from .store import Store
+    for name in cfg.exchanges:
+        p = cfg.data_path / f"{name}.sqlite"
+        if p.exists():
+            print(f"== {name} ==")
+            for k, v in review_strategies(Store(p), cfg, time.time(), cfg.ops.review_days, cfg.ops.review_min_trades).items():
+                print(f"  {k}: {v}")
+    return 0
+
+
+def cmd_resume_strategy(cfg, a) -> int:
+    from .store import Store
+    for name in cfg.exchanges:
+        p = cfg.data_path / f"{name}.sqlite"
+        if p.exists():
+            Store(p).delete(f"strategy_off:{a.name}")
+    print(f"estratégia {a.name} religada")
+    return 0
+
+
 def cmd_status(cfg, a) -> int:
     from .store import Store
     for name in cfg.exchanges:
@@ -215,7 +295,8 @@ def cmd_status(cfg, a) -> int:
         if not p.exists():
             continue
         s = Store(p)
-        print(f"== {name} ==  halted={s.get('halted')}  capital_inicial={s.get('start_capital')}  pnl_realizado={s.realized_pnl():+.2f}")
+        offs = [k for k in ("trend", "meanrev") if s.get(f"strategy_off:{k}")]
+        print(f"== {name} ==  halted={s.get('halted')}{'  DESLIGADAS: ' + str(offs) if offs else ''}  capital_inicial={s.get('start_capital')}  pnl_realizado={s.realized_pnl():+.2f}")
         for sym, pos in s.positions().items():
             print(f"  ABERTA {sym}: qtd={pos.amount:.6g} entrada={pos.entry_price:.6g} stop={pos.stop:.6g}")
         for t in s.trades(a.n):
@@ -262,7 +343,11 @@ def main(argv: list[str] | None = None) -> int:
         if nm == "validate":
             q.add_argument("--fast", action="store_true", help="sem walk-forward")
             q.add_argument("--strategy", choices=["trend", "meanrev"], help="valida uma estratégia sozinha")
-    sub.add_parser("report"); sub.add_parser("ml-report")
+    sub.add_parser("report"); sub.add_parser("ml-report"); sub.add_parser("backup"); sub.add_parser("review")
+    d = sub.add_parser("dashboard"); d.add_argument("--out", default="data/dashboard.html")
+    sv = sub.add_parser("serve"); sv.add_argument("--port", type=int, default=8787)
+    w = sub.add_parser("why"); w.add_argument("--symbol"); w.add_argument("-n", type=int, default=30)
+    rs = sub.add_parser("resume-strategy"); rs.add_argument("name", choices=["trend", "meanrev"])
     mt = sub.add_parser("ml-train")
     mt.add_argument("--strategy", default="trend", choices=["trend", "meanrev"])
     mt.add_argument("--exchange", default="binance", choices=["binance", "okx"])
@@ -277,7 +362,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Erro de configuração: {e}", file=sys.stderr)
         return 2
     return {"run": cmd_run, "check": cmd_check, "backtest": cmd_backtest, "status": cmd_status, "portfolio": cmd_portfolio, "walkforward": cmd_walkforward,
-            "validate": cmd_validate, "report": cmd_report, "ml-train": cmd_ml_train, "ml-report": cmd_ml_report,
+            "validate": cmd_validate, "report": cmd_report, "ml-train": cmd_ml_train, "ml-report": cmd_ml_report, "dashboard": cmd_dashboard, "serve": cmd_serve,
+            "why": cmd_why, "backup": cmd_backup, "review": cmd_review, "resume-strategy": cmd_resume_strategy,
             "halt": cmd_halt, "resume": cmd_resume}[a.cmd](cfg, a)
 
 

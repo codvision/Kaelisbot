@@ -63,11 +63,11 @@ ML é a parte mais sujeita a autoengano. Regras: ele **filtra e dimensiona, não
 - **Aceite:** em sombra por ≥ 8 semanas, melhora a expectativa líquida *fora da amostra* de forma estável; senão, não vai para produção.
 
 ## Fase 6 — Operação e observabilidade (contínua)
-- [ ] Painel (equity, posições, drawdown, slippage, latência) e **relatório diário/semanal** automático.
-- [ ] Log estruturado + trilha de auditoria de cada decisão ("por que comprou/não comprou").
-- [ ] CI (testes + lint), versionamento do `config.yaml`, migrações do banco, backup do estado.
-- [ ] Segredos em cofre (não só `.env`), rotação de chaves, runbook de incidente.
-- [ ] **Revisão mensal**: comparar expectativa real vs esperada; desligar estratégia que sair do intervalo previsto.
+- [x] Painel (`dashboard` gera HTML estático; `serve` em 127.0.0.1 via túnel SSH): capital, drawdown, posições, trades, decisões, slippage, latência do ciclo. **Relatório diário/semanal** automático no Telegram.
+- [x] Log estruturado (`log_json: true`) + trilha de auditoria de cada decisão: `python -m kaelisbot why --symbol BTC/USDT` mostra por que comprou, vendeu ou descartou um sinal.
+- [x] CI (pytest + ruff), cópia versionada do `config.yaml` a cada mudança, migrações versionadas do SQLite (`PRAGMA user_version`), backup diário com rotação (`backup`).
+- [x] Segredos via `NOME_FILE` (Docker/K8s secrets, systemd credentials, Vault Agent, `pass`), procedimento de rotação e **docs/RUNBOOK.md**. *Integração direta com um cofre específico (Vault/AWS Secrets Manager) não implementada: o padrão `_FILE` cobre sem acoplar o bot a um fornecedor.*
+- [x] **Revisão mensal** (dia 1 UTC, ou `review` a qualquer hora): expectativa real dos últimos 90 dias vs. baseline do `validate` aprovado; abaixo de −2 erros-padrão **e** negativa → desliga a estratégia e avisa (`resume-strategy` religa).
 
 ## Regras de promoção (valem sempre)
 1. Mudança nova: backtest → paper → live com **capital mínimo** → escala gradual (dobrar só após 4 semanas estáveis).

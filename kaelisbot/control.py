@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import threading
 import urllib.parse
 import urllib.request
+
+from .vault import secret
 
 log = logging.getLogger("kaelisbot.control")
 HELP = "/status | /halt | /resume | /flatten"
@@ -28,7 +29,7 @@ class TelegramControl(threading.Thread):
     def __init__(self, engines: dict, stop: threading.Event):
         super().__init__(name="telegram-control", daemon=True)
         self.engines, self.stop = engines, stop
-        self.token, self.chat = os.environ.get("TELEGRAM_BOT_TOKEN"), os.environ.get("TELEGRAM_CHAT_ID")
+        self.token, self.chat = secret("TELEGRAM_BOT_TOKEN"), secret("TELEGRAM_CHAT_ID")
         self.offset = 0
 
     @property

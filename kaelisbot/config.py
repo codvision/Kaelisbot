@@ -118,6 +118,15 @@ class MLCfg:
 
 
 @dataclass
+class OpsCfg:
+    daily_report: bool = True        # resumo diário (e semanal às segundas) no Telegram
+    backup_keep: int = 14            # backups diários do estado
+    review_days: int = 90
+    review_min_trades: int = 20
+    auto_disable: bool = True        # revisão mensal desliga estratégia fora do intervalo previsto
+
+
+@dataclass
 class ExchangeCfg:
     enabled: bool = True
     testnet: bool = False
@@ -131,12 +140,14 @@ class Config:
     mode: str = "paper"
     data_dir: str = "data"
     log_level: str = "INFO"
+    log_json: bool = False           # logs em JSON (uma linha por evento) para ferramentas de observabilidade
     loop_seconds: float = 10.0
     costs: CostsCfg = field(default_factory=CostsCfg)
     strategy: StrategyCfg = field(default_factory=StrategyCfg)
     risk: RiskCfg = field(default_factory=RiskCfg)
     meanrev: MeanRevCfg = field(default_factory=MeanRevCfg)
     ml: MLCfg = field(default_factory=MLCfg)
+    ops: OpsCfg = field(default_factory=OpsCfg)
     enabled_strategies: list[str] = field(default_factory=lambda: ["trend"])
     execution: ExecutionCfg = field(default_factory=ExecutionCfg)
     exchanges: dict[str, ExchangeCfg] = field(default_factory=dict)
@@ -215,6 +226,7 @@ def config_from_dict(raw: dict[str, Any]) -> Config:
         "risk": _build(RiskCfg, raw.pop("risk", None), "risk"),
         "meanrev": _build(MeanRevCfg, raw.pop("meanrev", None), "meanrev"),
         "ml": _build(MLCfg, raw.pop("ml", None), "ml"),
+        "ops": _build(OpsCfg, raw.pop("ops", None), "ops"),
         "execution": _build(ExecutionCfg, raw.pop("execution", None), "execution"),
     }
     exchanges = {

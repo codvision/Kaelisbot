@@ -53,7 +53,6 @@ def test_costs_hurt_and_window_restricts(pcfg):
 
 
 def test_drawdown_breaker_halts_in_crash(pcfg):
-    n = 700
     up = make_trend(400, seed=1, drift=0.004, vol=0.003)
     crash = make_trend(300, seed=2, drift=-0.02, vol=0.01, start=float(up["close"].iloc[-1]))
     crash["ts"] = up["ts"].iloc[-1] + 3600_000 * np.arange(1, 301)
@@ -81,7 +80,6 @@ def test_walk_forward_runs_and_chains_oos(pcfg):
 
 
 def test_validate_rejects_random_walk(pcfg):
-    rng = np.random.default_rng(0)
     dfs = {}
     for i, s in enumerate(("A/USDT", "B/USDT")):
         df = make_trend(2500, seed=40 + i, drift=0.0, vol=0.006)

@@ -14,3 +14,11 @@ packages = ["kaelisbot"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = ["integration: roda contra testnet real (precisa de chaves; ignorado por padrão)"]
+
+[tool.ruff]
+line-length = 160
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "UP"]
+ignore = ["E501", "E741", "B007", "E701", "E702", "E731", "B008", "B905", "UP017", "UP007"]
