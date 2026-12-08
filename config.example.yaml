@@ -46,6 +46,7 @@ risk:
   risk_per_trade_pct: 1.0     # % do capital arriscado por operação (até o stop)
   max_position_pct: 25        # máx. % do capital em uma posição
   max_open_positions: 3
+  max_total_exposure_pct: 60  # teto da soma de todas as posições (% do capital)
   max_daily_loss_pct: 3.0     # atingiu: sem novas entradas até 00:00 UTC
   max_drawdown_pct: 12.0      # atingiu: bot trava (e zera posições) até você rodar `resume`
   flatten_on_halt: true

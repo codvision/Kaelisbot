@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import os
+import queue
 import signal
 import urllib.request
 import threading
@@ -11,6 +12,7 @@ from pathlib import Path
 
 from .config import Config
 from .exchange import BaseExchange, Fill, build_exchange, new_client_id, tf_seconds
+from .control import TelegramControl
 from .notify import Notifier
 from .risk import RiskManager, utc_day
 from .store import Position, Store
@@ -33,6 +35,7 @@ class Engine:
         self._last_reason = ""
         self._started = False
         self._warned: dict[str, bool] = {}
+        self.commands: queue.Queue[str] = queue.Queue()  # comandos externos (Telegram), executados na thread do engine
         self.last_ok = time.time()
 
     # ---------- inicialização ----------
@@ -83,6 +86,7 @@ class Engine:
         if not self._started:
             self.start()
         now = now or time.time()
+        self._drain_commands()
         if self.store.get("halted"):
             self._manage_open(now)  # mesmo travado, posições abertas continuam protegidas
             return
@@ -122,6 +126,30 @@ class Engine:
         if now - self._last_snapshot > 300:
             self.store.add_equity(now, equity)
             self._last_snapshot = now
+
+    def _drain_commands(self) -> None:
+        while True:
+            try:
+                cmd = self.commands.get_nowait()
+            except queue.Empty:
+                return
+            if cmd in ("halt", "flatten"):
+                self.halt_file.write_text(cmd)
+            if cmd == "resume":
+                self.halt_file.unlink(missing_ok=True)
+                self.store.delete("halted")
+                self.store.set("reset_peak", True)
+            if cmd == "flatten":
+                for sym in list(self.store.positions()):
+                    self._close(sym, "flatten_manual")
+            self.notify.send(f"{self.name}: comando '{cmd}' executado")
+
+    def status_text(self) -> str:
+        pos = self.store.positions()
+        lines = [f"{self.name}: halted={self.store.get('halted') or ('HALT' if self.halt_file.exists() else 'não')} "
+                 f"pnl={self.store.realized_pnl():+.2f} posições={len(pos)}"]
+        lines += [f"  {s}: qtd={p.amount:.6g} entrada={p.entry_price:.6g} stop={p.stop:.6g}" for s, p in pos.items()]
+        return "\n".join(lines)
 
     def _manage_open(self, now: float) -> dict[str, float]:
         prices: dict[str, float] = {}
@@ -248,7 +276,8 @@ class Engine:
             return
         stop = tk.ask - self.cfg.strategy.atr_stop_mult * sig.atr
         equity = self.equity({s: self.ex.ticker(s).last for s in positions})
-        amount, why = self.risk.position_size(equity, self.available(), tk.ask, stop)
+        amount, why = self.risk.position_size(equity, self.available(), tk.ask, stop,
+                                              invested=sum(p.entry_cost for p in positions.values()))
         amount = self.ex.round_amount(sym, amount) if amount > 0 else 0.0
         if amount <= 0 or amount < self.ex.min_amount(sym) or amount * tk.ask < self.ex.min_cost(sym) * 1.02:
             log.info("%s %s: ordem inviável (%s, qtd=%s)", self.name, sym, why, amount)
@@ -384,6 +413,9 @@ def run_forever(cfg: Config) -> None:
     log.info("Kaelisbot iniciado | modo=%s | exchanges=%s", cfg.mode, [t.name for t in threads])
     for t in threads:
         t.start()
+    ctl = TelegramControl(engines, stop)
+    if ctl.enabled:
+        ctl.start()
     hb = os.environ.get("HEARTBEAT_URL")  # ex.: healthchecks.io — avisa se o bot parar
     while not stop.wait(60):
         healthy = len(engines) == len(threads) and all(time.time() - e.last_ok < max(120, cfg.loop_seconds * 6) for e in engines.values())

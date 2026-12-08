@@ -41,6 +41,7 @@ class RiskCfg:
     risk_per_trade_pct: float = 1.0
     max_position_pct: float = 25.0
     max_open_positions: int = 3
+    max_total_exposure_pct: float = 60.0  # soma das posições / capital
     max_daily_loss_pct: float = 3.0
     max_drawdown_pct: float = 12.0
     flatten_on_halt: bool = True
@@ -109,6 +110,7 @@ def validate(cfg: Config) -> Config:
     need(0 < r.risk_per_trade_pct <= 5, "risk_per_trade_pct deve estar em (0, 5]")
     need(0 < r.max_position_pct <= 100, "max_position_pct deve estar em (0, 100]")
     need(r.max_open_positions >= 1, "max_open_positions >= 1")
+    need(0 < r.max_total_exposure_pct <= 100, "max_total_exposure_pct em (0, 100]")
     need(0 < r.max_daily_loss_pct <= 50, "max_daily_loss_pct em (0, 50]")
     need(0 < r.max_drawdown_pct <= 90, "max_drawdown_pct em (0, 90]")
     need(r.max_daily_loss_pct <= r.max_drawdown_pct, "max_daily_loss_pct deve ser <= max_drawdown_pct")

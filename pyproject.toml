@@ -13,3 +13,4 @@ packages = ["kaelisbot"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["integration: roda contra testnet real (precisa de chaves; ignorado por padrão)"]

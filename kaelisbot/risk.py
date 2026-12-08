@@ -19,7 +19,8 @@ class RiskManager:
         self.r = risk
         self.costs = costs
 
-    def position_size(self, equity: float, available: float, entry: float, stop: float) -> tuple[float, str]:
+    def position_size(self, equity: float, available: float, entry: float, stop: float,
+                      invested: float = 0.0) -> tuple[float, str]:
         """Quantidade (base) tal que, se o stop for atingido, a perda ≈ risk_per_trade_pct do capital,
         incluindo taxas (entrada+saída) e slippage. Retorna (0, motivo) se inválido."""
         if entry <= 0 or stop <= 0 or stop >= entry:
@@ -30,7 +31,10 @@ class RiskManager:
         cost_per_unit = entry * (2 * self.costs.fee_pct + self.costs.slippage_pct) / 100
         loss_per_unit = (entry - stop) + cost_per_unit
         by_risk = equity * self.r.risk_per_trade_pct / 100 / loss_per_unit
-        notional_cap = min(equity * self.r.max_position_pct / 100, available * 0.995)
+        room = equity * self.r.max_total_exposure_pct / 100 - invested
+        if room <= 0:
+            return 0.0, "teto de exposição total atingido"
+        notional_cap = min(equity * self.r.max_position_pct / 100, available * 0.995, room)
         amount = min(by_risk, notional_cap / entry)
         if amount <= 0:
             return 0.0, "sem saldo disponível"
