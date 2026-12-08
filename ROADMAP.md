@@ -28,10 +28,10 @@ Reduz o risco de **operar algo que não tem vantagem**.
 - **Aceite (para ir ao live):** expectativa positiva após custos em vários ativos e períodos, drawdown simulado abaixo do limite configurado, e paper ≥ 4 semanas coerente com o backtest.
 
 ## Fase 2 — Execução mais barata e precisa
-- [ ] Ordens **limit/post-only** quando possível (taxa menor, sem slippage), com timeout e fallback a mercado.
-- [ ] Fatiamento (TWAP) para tamanhos que movem o book; liquidez mínima por par.
-- [ ] Otimizar taxas (BNB na Binance, nível VIP/maker).
-- [ ] Medir e registrar **slippage real por trade**; alerta se piorar.
+- [x] Ordens **limit/post-only** (`entry_mode: limit`), com timeout e fallback a mercado se o preço não fugiu. Saídas continuam a mercado/stop nativo, de propósito (urgência > taxa).
+- [x] Liquidez mínima por par e teto de ordem como % do volume de 24h. *TWAP não implementado de propósito: com capital de varejo a ordem não move o book; reavaliar se o capital crescer muito.*
+- [x] Taxa real da conta lida na inicialização (usa a maior entre real e configurada); `check` mostra o valor. *Ativar o desconto com BNB é ação manual na conta Binance.*
+- [x] Medir e registrar **slippage real por trade**; alerta no Telegram se a média passar de 2x o assumido.
 
 ## Fase 3 — Risco adaptativo
 - [ ] **Dimensionamento por volatilidade** (alvo de vol da carteira) em vez de % fixo.

@@ -28,6 +28,7 @@ class Ticker:
     bid: float
     ask: float
     last: float
+    quote_volume: float = 0.0  # volume 24h em quote (0 = desconhecido)
 
 
 @dataclass
@@ -99,7 +100,7 @@ class BaseExchange:
         t = self._retry(self.client.fetch_ticker, symbol)
         last = float(t["last"] or t.get("close") or 0)
         bid, ask = float(t.get("bid") or last), float(t.get("ask") or last)
-        return Ticker(bid, ask, last)
+        return Ticker(bid, ask, last, float(t.get("quoteVolume") or 0.0))
 
     def market(self, symbol: str) -> dict:
         self.load()
@@ -132,6 +133,12 @@ class BaseExchange:
         raise NotImplementedError
     def buy(self, symbol: str, amount: float, ref_price: float, client_id: str | None = None) -> Fill: raise NotImplementedError
     def sell(self, symbol: str, amount: float, client_id: str | None = None) -> Fill: raise NotImplementedError
+    def limit_buy(self, symbol: str, amount: float, price: float, timeout: float, client_id: str | None = None) -> Fill | None:
+        """Ordem passiva (post-only). Espera até `timeout`, cancela o que sobrar e devolve o preenchido (ou None)."""
+        raise NotImplementedError
+    def fee_rate(self, symbol: str) -> float | None:
+        """Taxa taker real da conta (fração, ex.: 0.001), se disponível."""
+        return None
     def find_order(self, symbol: str, client_id: str) -> tuple[str, Fill | None]:
         """Consulta ordem pelo clientOrderId -> ('filled', Fill) | ('none', None). Ordem aberta é cancelada."""
         raise NotImplementedError
@@ -241,6 +248,33 @@ class LiveExchange(BaseExchange):
         o = self._retry(self.client.create_order, symbol, "market", "sell", amount, None,
                         self._create_params(client_id), tries=1)
         return self._to_fill(self._await(o, symbol), symbol, "sell")
+
+    def limit_buy(self, symbol: str, amount: float, price: float, timeout: float, client_id: str | None = None) -> Fill | None:
+        price = float(self.client.price_to_precision(symbol, price))
+        try:
+            o = self._retry(self.client.create_order, symbol, "limit", "buy", amount, price,
+                            self._create_params(client_id, {"postOnly": True}), tries=1)
+        except ccxt.InvalidOrder as e:  # post-only que cruzaria o book é rejeitado: tratar como "não executou"
+            log.info("%s %s: limit post-only rejeitada (%s)", self.name, symbol, type(e).__name__)
+            return None
+        deadline = time.time() + timeout
+        while o.get("status") == "open" and time.time() < deadline:
+            time.sleep(min(1.0, max(0.05, deadline - time.time())))
+            o = self._retry(self.client.fetch_order, o["id"], symbol)
+        if o.get("status") == "open":
+            try:
+                self.client.cancel_order(o["id"], symbol)
+            except (ccxt.OrderNotFound, ccxt.InvalidOrder):
+                pass
+            o = self._retry(self.client.fetch_order, o["id"], symbol)
+        return self._to_fill(o, symbol, "buy") if o.get("filled") else None
+
+    def fee_rate(self, symbol: str) -> float | None:
+        try:
+            f = self._retry(self.client.fetch_trading_fee, symbol)
+            return float(f["taker"]) if f and f.get("taker") is not None else None
+        except Exception:  # noqa: BLE001
+            return None
 
     def find_order(self, symbol: str, client_id: str) -> tuple[str, Fill | None]:
         try:
@@ -358,6 +392,24 @@ class PaperExchange(BaseExchange):
         fill = self._do_sell(symbol, amount, self.ticker(symbol).bid * (1 - self.costs.slippage_pct / 100))
         self._remember(client_id, fill, "sell")
         return fill
+
+    def limit_buy(self, symbol: str, amount: float, price: float, timeout: float, client_id: str | None = None) -> Fill | None:
+        """Simulação conservadora: só executa se o ask descer até o preço limite durante a espera."""
+        deadline = time.time() + timeout
+        while True:
+            if self.ticker(symbol).ask <= price:
+                cost = amount * price
+                if cost > self.free_quote():
+                    raise RuntimeError("saldo paper insuficiente")
+                fee_base = amount * self.costs.maker_fee_pct / 100
+                self.store.set("paper_quote", self.free_quote() - cost)
+                self.store.set(f"paper_base:{symbol}", self.free_base(symbol) + amount - fee_base)
+                fill = Fill(price, amount - fee_base, cost, fee_base * price, f"paper-{time.time_ns()}")
+                self._remember(client_id, fill, "buy")
+                return fill
+            if time.time() >= deadline:
+                return None
+            time.sleep(min(0.05, max(0.0, deadline - time.time())))
 
     def find_order(self, symbol: str, client_id: str) -> tuple[str, Fill | None]:
         d = self.store.get(f"paper_order:{client_id}")

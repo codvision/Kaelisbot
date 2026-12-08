@@ -60,6 +60,9 @@ def cmd_check(cfg, a) -> int:
             if bad:
                 ok = False
                 print(f"[{name}] pares inválidos: {bad}")
+            fr = ex.fee_rate(x.symbols[0])
+            if fr is not None:
+                print(f"[{name}] taxa taker real: {fr*100:.3f}% (config: {cfg.costs.fee_pct}%)" + ("  <- ajuste fee_pct" if fr*100 > cfg.costs.fee_pct else ""))
             if bal < x.capital:
                 print(f"[{name}] aviso: saldo menor que o capital configurado")
         except Exception as e:  # noqa: BLE001

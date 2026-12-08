@@ -1,6 +1,7 @@
 """Motor de execução: um Engine por exchange, cada um em sua thread."""
 from __future__ import annotations
 
+import dataclasses
 import logging
 import os
 import queue
@@ -35,6 +36,7 @@ class Engine:
         self._last_reason = ""
         self._started = False
         self._warned: dict[str, bool] = {}
+        self._slip_alert = 0.0
         self.commands: queue.Queue[str] = queue.Queue()  # comandos externos (Telegram), executados na thread do engine
         self.last_ok = time.time()
 
@@ -50,10 +52,21 @@ class Engine:
                 raise RuntimeError(f"{self.name}: sem saldo {self.xcfg.quote} disponível")
             self.store.set("start_capital", cap)
             log.info("%s: capital do bot = %.2f %s", self.name, cap, self.xcfg.quote)
+        self._sync_fees()
         self._resolve_intents()
         self._reconcile()
         self._started = True
         self.notify.send(f"{self.name} iniciado ({self.cfg.mode}) | pares: {', '.join(self.xcfg.symbols)}")
+
+    def _sync_fees(self) -> None:
+        """Usa a taxa REAL da conta se for maior que a configurada (sizing e relatórios ficam honestos)."""
+        try:
+            real = self.ex.fee_rate(self.xcfg.symbols[0])
+        except Exception:  # noqa: BLE001
+            real = None
+        if real is not None and real * 100 > self.cfg.costs.fee_pct + 1e-9:
+            log.warning("%s: taxa real %.3f%% > configurada %.3f%%; usando a real", self.name, real * 100, self.cfg.costs.fee_pct)
+            self.risk = RiskManager(self.cfg.risk, dataclasses.replace(self.cfg.costs, fee_pct=real * 100))
 
     def _reconcile(self) -> None:
         """Confere posições gravadas com o saldo real (ex.: você vendeu manualmente)."""
@@ -274,33 +287,77 @@ class Engine:
         if tk.ask > signal_close * (1 + r.max_chase_pct / 100):
             log.info("%s %s: preço já fugiu do sinal; ignorando", self.name, sym)
             return
+        e = self.cfg.execution
+        if tk.quote_volume and tk.quote_volume < e.min_24h_volume_quote:
+            log.info("%s %s: liquidez baixa (%.0f/24h); ignorando", self.name, sym, tk.quote_volume)
+            return
         stop = tk.ask - self.cfg.strategy.atr_stop_mult * sig.atr
         equity = self.equity({s: self.ex.ticker(s).last for s in positions})
         amount, why = self.risk.position_size(equity, self.available(), tk.ask, stop,
                                               invested=sum(p.entry_cost for p in positions.values()))
+        if tk.quote_volume and amount > 0:  # limita impacto de mercado
+            amount = min(amount, tk.quote_volume * e.max_order_pct_of_volume / 100 / tk.ask)
         amount = self.ex.round_amount(sym, amount) if amount > 0 else 0.0
         if amount <= 0 or amount < self.ex.min_amount(sym) or amount * tk.ask < self.ex.min_cost(sym) * 1.02:
             log.info("%s %s: ordem inviável (%s, qtd=%s)", self.name, sym, why, amount)
             return
         cid = new_client_id()
-        # grava a INTENÇÃO antes de enviar: se o processo cair, a reinicialização consulta a exchange pelo cid
-        self.store.set(f"intent:{sym}", {"side": "buy", "cid": cid, "ts": now, "stop": stop, "atr": sig.atr, "reason": sig.reason})
+        cids = [cid]
+        # grava a INTENÇÃO antes de enviar: se o processo cair, a reinicialização consulta a exchange pelos cids
+        self.store.set(f"intent:{sym}", {"side": "buy", "cid": cid, "cids": cids, "ts": now, "stop": stop,
+                                         "atr": sig.atr, "reason": sig.reason})
         try:
-            fill = self.ex.buy(sym, amount, tk.ask, client_id=cid)
-        except Exception as e:  # noqa: BLE001
-            log.error("%s %s: compra falhou/incerta: %s", self.name, sym, e)
+            fill = self._execute_entry(sym, amount, tk, signal_close, cids, sym_intent=f"intent:{sym}")
+        except Exception as ex_:  # noqa: BLE001
+            log.error("%s %s: compra falhou/incerta: %s", self.name, sym, ex_)
             self._resolve_intents(only=sym)  # pode ter executado mesmo com erro de rede
             if not self.store.positions().get(sym):
-                self.notify.send(f"⚠️ {self.name} {sym}: compra falhou ({type(e).__name__})")
+                self.notify.send(f"⚠️ {self.name} {sym}: compra falhou ({type(ex_).__name__})")
+            return
+        if fill is None:
+            self.store.delete(f"intent:{sym}")
+            log.info("%s %s: entrada não executada", self.name, sym)
             return
         self._open_position(sym, fill, stop, sig.atr, sig.reason, now, ref=tk.ask)
         self.store.delete(f"intent:{sym}")
+
+    def _execute_entry(self, sym: str, amount: float, tk, signal_close: float, cids: list[str], sym_intent: str) -> Fill | None:
+        """market: direto. limit: post-only no bid; se não executar, cai para mercado (se configurado e o preço não fugiu)."""
+        e, r = self.cfg.execution, self.cfg.risk
+        if e.entry_mode == "limit":
+            fill = self.ex.limit_buy(sym, amount, tk.bid, e.entry_timeout_seconds, client_id=cids[0])
+            if fill and fill.amount >= amount * 0.1 * (1 - self.cfg.costs.maker_fee_pct / 100):
+                return fill  # execução (total ou parcial relevante) como maker
+            if fill:  # fatia irrisória: mantém no contabilizado e segue ao fallback para o restante
+                log.info("%s %s: limit preencheu só %.6g; tratando como não executada", self.name, sym, fill.amount)
+            if not e.entry_fallback_market:
+                return fill
+            now_tk = self.ex.ticker(sym)
+            if now_tk.ask > signal_close * (1 + r.max_chase_pct / 100):
+                return fill
+            cid2 = new_client_id()
+            cids.append(cid2)
+            it = self.store.get(sym_intent) or {}
+            self.store.set(sym_intent, {**it, "cids": cids})
+            m = self.ex.buy(sym, amount, now_tk.ask, client_id=cid2)
+            if fill:  # une as duas execuções
+                tot = fill.amount + m.amount
+                return Fill((fill.price * fill.amount + m.price * m.amount) / tot, tot, fill.quote + m.quote,
+                            fill.fee_quote + m.fee_quote, m.order_id)
+            return m
+        return self.ex.buy(sym, amount, tk.ask, client_id=cids[0])
 
     def _track_slip(self, kind: str, ref: float, px: float) -> None:
         if ref > 0 and px > 0:
             bps = (px / ref - 1) * 1e4 if kind == "buy" else (ref / px - 1) * 1e4  # positivo = custo
             hist = self.store.get("slip", [])[-199:]
-            self.store.set("slip", hist + [[time.time(), kind, round(bps, 2)]])
+            hist = hist + [[time.time(), kind, round(bps, 2)]]
+            self.store.set("slip", hist)
+            vals = [h[2] for h in hist if h[1] == kind][-20:]
+            limit = max(10.0, 2 * self.cfg.costs.slippage_pct * 100)  # 2x o assumido (bps)
+            if len(vals) >= 10 and sum(vals) / len(vals) > limit and time.time() - self._slip_alert > 86400:
+                self._slip_alert = time.time()
+                self.notify.send(f"⚠️ {self.name}: slippage médio de {kind} {sum(vals)/len(vals):.1f} bps (> {limit:.0f} bps assumidos). Revise custos/liquidez.")
 
     def _open_position(self, sym: str, fill: Fill, stop: float, atr: float, reason: str, now: float, ref: float = 0.0) -> None:
         self._track_slip("buy", ref, fill.price)
@@ -316,6 +373,14 @@ class Engine:
             except Exception as e:  # noqa: BLE001
                 log.error("%s %s: stop nativo pós-compra falhou: %s", self.name, sym, e)
 
+    @staticmethod
+    def _merge(fills: list[Fill]) -> Fill | None:
+        if not fills:
+            return None
+        tot = sum(f.amount for f in fills)
+        px = sum(f.price * f.amount for f in fills) / tot if tot else fills[0].price
+        return Fill(px, tot, sum(f.quote for f in fills), sum(f.fee_quote for f in fills), fills[-1].order_id)
+
     def _resolve_intents(self, only: str | None = None) -> None:
         """Fecha a brecha 'ordem enviada, estado não gravado': consulta a exchange pelo clientOrderId."""
         for sym in self.xcfg.symbols:
@@ -324,7 +389,9 @@ class Engine:
             it = self.store.get(f"intent:{sym}")
             if not it:
                 continue
-            state, fill = self.ex.find_order(sym, it["cid"])
+            fills = [f for st, f in (self.ex.find_order(sym, c) for c in it.get("cids") or [it["cid"]]) if st == "filled" and f]
+            fill = self._merge(fills)
+            state = "filled" if fill else "none"
             if state == "filled" and fill and it["side"] == "buy" and not self.store.positions().get(sym):
                 log.warning("%s %s: compra recuperada pelo clientOrderId", self.name, sym)
                 self._open_position(sym, fill, it["stop"], it["atr"], it["reason"] + " (recuperada)", it["ts"])

@@ -6,6 +6,7 @@ loop_seconds: 10       # frequência de checagem de stops/preço
 
 costs:                 # usado em simulação, dimensionamento e backtest
   fee_pct: 0.10        # taxa por ordem (taker). Ajuste ao seu nível de VIP/BNB
+  maker_fee_pct: 0.10  # taxa de ordens limit (maker)
   slippage_pct: 0.05
 
 execution:
@@ -14,6 +15,11 @@ execution:
   stop_min_step_pct: 0.15     # trailing: só reajusta a ordem se o stop subiu ≥ 0.15%
   stop_update_seconds: 30
   backstop_gap_pct: 1.0       # se o preço furar o stop nativo em 1%, o bot vende a mercado
+  entry_mode: market          # limit = ordem post-only no bid (taxa maker, sem slippage; pode não executar)
+  entry_timeout_seconds: 20
+  entry_fallback_market: true
+  min_24h_volume_quote: 5000000   # liquidez mínima do par (USDT/24h)
+  max_order_pct_of_volume: 0.1    # ordem máxima = 0.1% do volume de 24h
 
 exchanges:
   binance:

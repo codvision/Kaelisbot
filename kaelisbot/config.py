@@ -18,6 +18,7 @@ class ConfigError(ValueError):
 @dataclass
 class CostsCfg:
     fee_pct: float = 0.10
+    maker_fee_pct: float = 0.10
     slippage_pct: float = 0.05
 
 
@@ -58,6 +59,11 @@ class ExecutionCfg:
     stop_min_step_pct: float = 0.15     # só move o stop nativo se subiu pelo menos isto
     stop_update_seconds: float = 30.0   # intervalo mínimo entre ajustes do stop nativo
     backstop_gap_pct: float = 1.0       # stop por software dispara se preço furar o nativo em X%
+    entry_mode: str = "market"          # market | limit (post-only no bid, taxa maker e sem slippage)
+    entry_timeout_seconds: float = 20.0
+    entry_fallback_market: bool = True  # limit não executou: entra a mercado (se o preço não fugiu)
+    min_24h_volume_quote: float = 5_000_000.0  # não opera pares com menos liquidez que isto
+    max_order_pct_of_volume: float = 0.1       # ordem <= 0.1% do volume de 24h (limita impacto)
 
 
 @dataclass
@@ -119,6 +125,7 @@ def validate(cfg: Config) -> Config:
     need(s.ema_fast < s.ema_slow < s.ema_trend <= 250, "exige ema_fast < ema_slow < ema_trend <= 250")
     need(s.atr_stop_mult > 0, "atr_stop_mult > 0")
     e = cfg.execution
+    need(e.entry_mode in ("market", "limit") and e.entry_timeout_seconds >= 0, "execution.entry_mode inválido")
     need(0 < e.stop_limit_buffer_pct <= 5 and e.stop_min_step_pct >= 0 and e.stop_update_seconds >= 5
          and 0 < e.backstop_gap_pct <= 10, "execution: valores inválidos")
     for name, ex in cfg.exchanges.items():
